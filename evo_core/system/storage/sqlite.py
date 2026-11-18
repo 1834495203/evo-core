@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 import json
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any, Iterator
 
@@ -115,16 +116,36 @@ class SqliteResearchStore:
         with self.connection() as db:
             return self.study_in(db, study_id)
 
+    def _validate_ref_belongs_to_study(self, db: sqlite3.Connection, study_id: str, ref: str) -> None:
+        row = db.execute("SELECT study_id FROM records WHERE id=? UNION ALL SELECT study_id FROM jobs WHERE id=?",
+                         (ref, ref)).fetchall()
+        if row:
+            if any(r[0] != study_id for r in row):
+                raise ValueError(f"Reference is missing or belongs to another study: {ref}")
+            return
+        if re.fullmatch(r"diag_[a-f0-9]{12}", ref):
+            diag_path = self.path.parent / "engineering" / ref / "record.json"
+            if diag_path.is_file():
+                try:
+                    diag = json.loads(diag_path.read_text(encoding="utf-8"))
+                except Exception:
+                    diag = {}
+                if diag.get("study_id") == study_id:
+                    return
+        if ref.startswith("artifact:"):
+            digest_hex = ref.removeprefix("artifact:")
+            if len(digest_hex) == 64 and all(c in "0123456789abcdef" for c in digest_hex):
+                if (self.path.parent / "artifacts" / digest_hex).is_file():
+                    return
+        raise ValueError(f"Reference is missing or belongs to another study: {ref}")
+
     def append(self, record: ResearchRecord, *, expected_revision: int | None = None) -> Study:
         with self.connection(write=True) as db:
             study = self.study_in(db, record.study_id)
             if expected_revision is not None and study.revision != expected_revision:
                 raise ConflictError("Evidence arrived or the plan changed; refresh the snapshot")
             for ref in record.refs:
-                row = db.execute("SELECT study_id FROM records WHERE id=? UNION ALL SELECT study_id FROM jobs WHERE id=?",
-                                 (ref, ref)).fetchall()
-                if not row or any(r[0] != study.id for r in row):
-                    raise ValueError(f"Reference is missing or belongs to another study: {ref}")
+                self._validate_ref_belongs_to_study(db, study.id, ref)
             db.execute("INSERT INTO records VALUES(?,?,?)", (record.id, study.id, encode(document(record))))
             if record.kind == "decision":
                 study = replace(study, next_action=record.details["next_action"])
@@ -292,10 +313,31 @@ class SqliteResearchStore:
             return job_from(json.loads(rows[0][0]))
 
     def resolve_experiment_refs(self, study_id: str, refs) -> tuple[str, ...]:
-        """Canonicalize named experiment evidence, preserving record IDs and other references."""
+        """Canonicalize named experiment, diagnostic, and paper references in this study."""
         resolved = []
         with self.connection() as db:
-            for ref in refs:
+            source_by_paper_id: dict[str, str] | None = None
+            for raw in refs:
+                ref = str(raw or "").strip()
+                if not ref:
+                    continue
+                if ref.startswith("diagnostic:"):
+                    ref = ref.removeprefix("diagnostic:").strip()
+                elif ref.startswith("paper:") or re.fullmatch(r"paper-\d+", ref):
+                    paper_id = ref.removeprefix("paper:").strip()
+                    if source_by_paper_id is None:
+                        source_by_paper_id = {}
+                        for body_json, in db.execute(
+                            "SELECT body FROM records WHERE study_id=? ORDER BY rowid", (study_id,)
+                        ):
+                            rec = json.loads(body_json)
+                            if rec.get("kind") == "source":
+                                pid = ((rec.get("details") or {}).get("module_ref") or {}).get("id")
+                                if pid:
+                                    source_by_paper_id[str(pid)] = str(rec["id"])
+                    if paper_id in source_by_paper_id:
+                        resolved.append(source_by_paper_id[paper_id])
+                        continue
                 try:
                     key = experiment_name_key(ref)
                 except ValueError:
@@ -308,7 +350,7 @@ class SqliteResearchStore:
                     (study_id, key),
                 ).fetchone()
                 resolved.append(row[0] if row else ref)
-        return tuple(resolved)
+        return tuple(dict.fromkeys(resolved))
 
     def claim(self, worker_id: str, study_id: str | None = None) -> Job | None:
         with self.connection(write=True) as db:

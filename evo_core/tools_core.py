@@ -2,9 +2,48 @@
 
 from __future__ import annotations
 
+import difflib
 from typing import Any
 
 from .protocol import HookContext, RunState, ToolDef
+
+
+def _closest_section_hint(text: str, old_string: str) -> str:
+    """Return a nearby line-numbered snippet when *old_string* does not match."""
+    lines = text.splitlines()
+    needle_lines = [ln.strip() for ln in old_string.splitlines() if ln.strip()]
+    if not lines or not needle_lines:
+        return ""
+    win = max(1, min(len(lines), len(needle_lines)))
+    anchor = needle_lines[0]
+    needle = "\n".join(needle_lines[:win])
+    best_idx, best_score = 0, 0.0
+    for idx in range(len(lines)):
+        cand = "\n".join(ln.strip() for ln in lines[idx : idx + win])
+        score = difflib.SequenceMatcher(None, needle, cand).ratio()
+        if anchor and anchor in lines[idx]:
+            score += 0.25
+        if score > best_score:
+            best_idx, best_score = idx, score
+    if best_score < 0.35:
+        return ""
+    lo = max(0, best_idx - 2)
+    hi = min(len(lines), best_idx + win + 4)
+    snippet = "\n".join(f"{k + 1}: {lines[k]}" for k in range(lo, hi))
+    return f"\nClosest section (lines {lo + 1}-{hi}):\n{snippet}"
+
+
+def _match_line_numbers(text: str, needle: str, limit: int = 10) -> list[int]:
+    """Return 1-based line numbers for up to *limit* occurrences of *needle*."""
+    positions: list[int] = []
+    pos = 0
+    while needle and len(positions) < limit:
+        found = text.find(needle, pos)
+        if found == -1:
+            break
+        positions.append(text[:found].count("\n") + 1)
+        pos = found + max(1, len(needle))
+    return positions
 
 
 def build_core_tools(state: RunState, ctx: HookContext) -> list[ToolDef]:
@@ -66,22 +105,34 @@ def build_core_tools(state: RunState, ctx: HookContext) -> list[ToolDef]:
         if not target.is_file():
             return f"Error: file not found: {file_path}"
         text = target.read_text(encoding="utf-8", errors="replace")
-        count = text.count(old_string)
+        src, old, new = text, old_string, new_string
+        count = src.count(old)
+        eol = None
+        if count == 0 and old_string:
+            norm_text = text.replace("\r\n", "\n")
+            norm_old = old_string.replace("\r\n", "\n")
+            norm_count = norm_text.count(norm_old)
+            if norm_count > 0:
+                src, old, new, count = norm_text, norm_old, new_string.replace("\r\n", "\n"), norm_count
+                eol = "\r\n" if "\r\n" in text else "\n"
         if count == 0:
-            return f"Error: old_string not found in {file_path}"
+            return f"Error: old_string not found in {file_path}.{_closest_section_hint(text, old_string)}"
         if count > 1 and not replace_all:
+            positions = _match_line_numbers(src, old)
             return (
-                f"Error: old_string matched {count} times in {file_path}. "
+                f"Error: old_string matched {count} times in {file_path} (lines {positions}). "
                 "Provide more context or pass replace_all=true."
             )
-        updated = (
-            text.replace(old_string, new_string)
-            if replace_all
-            else text.replace(old_string, new_string, 1)
-        )
-        target.write_text(updated, encoding="utf-8")
+        updated = src.replace(old, new) if replace_all else src.replace(old, new, 1)
+        if eol == "\r\n":
+            updated = updated.replace("\n", "\r\n")
+            target.write_bytes(updated.encode("utf-8"))
+        else:
+            target.write_text(updated, encoding="utf-8")
         note_id = ctx.observe_file(sandbox.rel_path(target), updated) if ctx.observe_file else None
-        return f"Updated {sandbox.rel_path(target)} ({count if replace_all else 1} replacement(s))." + (f" Archived note {note_id}" if note_id else "")
+        return f"Updated {sandbox.rel_path(target)} ({count if replace_all else 1} replacement(s))." + (
+            f" Archived note {note_id}" if note_id else ""
+        )
 
     def execute(command: str, timeout: int | None = None, purpose: str | None = None,
                 experiment_ids: list[str] | None = None) -> str:

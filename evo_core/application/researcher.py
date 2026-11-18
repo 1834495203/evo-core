@@ -139,10 +139,32 @@ class ResearcherTools:
         return None
 
     def wait_for_experiments(self, experiments=None, wait_seconds=120):
-        options = {"experiments": experiments} if experiments else {}
+        diag_refs = [
+            ref.removeprefix("diagnostic:")
+            for ref in (experiments or ())
+            if ref.startswith(("diag_", "diagnostic:"))
+        ]
+        exp_refs = [
+            ref for ref in (experiments or ())
+            if not ref.startswith(("diag_", "diagnostic:"))
+        ]
+        if diag_refs and not exp_refs:
+            return self.engineering.wait_for(diag_refs, timeout_seconds=wait_seconds)
+        if not experiments:
+            running_diags = [d["id"] for d in self.engineering.recent(4) if d.get("status") == "running"]
+            has_pending_exps = any(
+                j["status"] in {"queued", "running"} or (j["status"] == "succeeded" and j["spec"].get("check_entrypoint") and not j.get("checks"))
+                for j in self.snapshot()["jobs"]
+            )
+            if running_diags and not has_pending_exps:
+                return self.engineering.wait_for(running_diags, timeout_seconds=wait_seconds)
+        options = {"experiments": exp_refs} if exp_refs else {}
         results = self.call("poll_experiments", wait_seconds=wait_seconds, **options)
-        return [self.experiment_brief(result, self.system.harness.get(result["job_id"])
-                                      if result.get("status") == "failed" else None) for result in results]
+        briefs = [self.experiment_brief(result, self.system.harness.get(result["job_id"])
+                                       if result.get("status") == "failed" else None) for result in results]
+        if diag_refs:
+            briefs.extend(self.engineering.wait_for(diag_refs, timeout_seconds=wait_seconds))
+        return briefs
 
     def experiment_brief(self, result, job=None):
         brief = {key: result[key] for key in ("job_id", "name", "status", "checks_passed", "error") if key in result}
@@ -242,8 +264,8 @@ class ResearcherTools:
             del pending[:-100]
         if repeated:
             result["previously_read"] = True
-        last_notice = state.metadata.get("last_reading_note_notice", -5)
-        if (repeated or len(pending) >= 3) and state.model_calls - last_notice >= 5:
+        last_notice = state.metadata.get("last_reading_note_notice", -12)
+        if (repeated or len(pending) >= 8) and state.model_calls - last_notice >= 12:
             state.metadata["last_reading_note_notice"] = state.model_calls
             state.add_notice(
                 "[Reading progress] Source passages saved without an observation or review: "
@@ -253,16 +275,36 @@ class ResearcherTools:
             )
 
     def record_note(self, kind, text, refs=None, scope="study", choice="", next_action="", outcome="", document_ref=""):
+        kind_aliases = {
+            "note": "observation",
+            "notes": "observation",
+            "finding": "observation",
+            "draft": "observation",
+            "lit_review": "review",
+            "literature_review": "review",
+            "plan": "method",
+        }
+        kind = kind_aliases.get(str(kind or "").strip().lower(), str(kind or "").strip().lower())
         if scope not in {"study", "project"}:
             raise ValueError("scope must be study or project")
         if outcome and outcome not in {"supported", "refuted", "inconclusive", "unassessed"}:
             raise ValueError("Unknown scientific outcome")
-        if scope == "project" and (self.project_notes is None or not refs):
+        refs_list = list(refs or ())
+        if scope == "project" and not refs_list and document_ref:
+            snapshot_hint = self.snapshot()
+            for r in reversed(snapshot_hint["records"]):
+                if (
+                    r["details"].get("document_ref") == document_ref
+                    or document_reference(r) == document_ref
+                ) and (r["kind"] == "source" or r["details"].get("reading_receipt")):
+                    refs_list.append(r["id"])
+                    break
+        if scope == "project" and (self.project_notes is None or not refs_list):
             raise ValueError("Project memory requires a configured notebook and evidence references")
         memory_evidence = None
         if scope == "project":
             snapshot = self.snapshot()
-            resolved = self.system.store.resolve_experiment_refs(self.ctx.study_id, refs)
+            resolved = self.system.store.resolve_experiment_refs(self.ctx.study_id, refs_list)
             memory_evidence = [
                 {"id": r["id"], "title": r["text"], "url": r["details"].get("url"),
                  "reading_depth": r["details"].get("reading_depth"), "locator": r["details"].get("locator")}
@@ -279,8 +321,26 @@ class ResearcherTools:
                  "metrics": (j["result"] or {}).get("metrics", {}), "error": (j["result"] or {}).get("error", "")}
                 for j in snapshot["jobs"] if j["id"] in resolved and (j["checks"] or j["status"] == "failed")
             )
+            if self.single:
+                for ref in resolved:
+                    if re.fullmatch(r"diag_[a-f0-9]{12}", ref):
+                        try:
+                            diag = self.engineering.read(ref)
+                        except (FileNotFoundError, ValueError):
+                            continue
+                        memory_evidence.append({
+                            "id": ref, "kind": diag.get("kind"), "status": diag.get("status"),
+                            "purpose": diag.get("purpose", ""),
+                        })
+                    elif ref.startswith("artifact:"):
+                        memory_evidence.append({"id": ref, "kind": "artifact"})
             if not memory_evidence:
-                raise ValueError("Project memory must reference a read source, archived passage, checked experiment, or recorded failure")
+                valid_sources = [r["id"] for r in snapshot["records"] if r["kind"] == "source"][-3:]
+                valid_jobs = [j["id"] for j in snapshot["jobs"] if j["checks"] or j["status"] == "failed"][-3:]
+                raise ValueError(
+                    "Project memory must reference a read source, archived passage, diagnostic, checked experiment, or recorded failure. "
+                    f"Available recent refs: sources={valid_sources}, jobs={valid_jobs}"
+                )
         details = {"scope": scope}
         if document_ref:
             if not self.single:
@@ -289,7 +349,7 @@ class ResearcherTools:
             details["document_ref"] = document_ref
         if kind == "decision":
             details.update(choice=choice, next_action=next_action)
-        record = self.system.notebook.record(self.ctx.study_id, kind, text, tuple(refs or ()), details)
+        record = self.system.notebook.record(self.ctx.study_id, kind, text, tuple(refs_list), details)
         if self.single and kind in {"review", "observation", "decision", "hypothesis", "limitation"}:
             pending = self.ctx.state.metadata.get("readings_without_notes", [])
             noted = self.ctx.state.metadata.get("noted_readings", [])
@@ -339,6 +399,14 @@ class ResearcherTools:
                       view="auto"):
         limit = max(1, min(limit, 20))
         max_chars = max(1, min(max_chars, 2400))
+        reference = str(reference or "").strip()
+        if self.single:
+            if re.fullmatch(r"diag_[a-f0-9]{12}", reference):
+                reference = f"diagnostic:{reference}"
+            elif re.fullmatch(r"paper-\d+", reference):
+                reference = f"paper:{reference}"
+            elif re.fullmatch(r"[a-f0-9]{64}", reference):
+                reference = f"artifact:{reference}"
         if self.single and reference.startswith("workspace:"):
             path = self.ctx.sandbox.resolve_path(reference.removeprefix("workspace:"))
             if not path.is_file() or path.stat().st_size > 40_000_000:
@@ -557,10 +625,12 @@ class ResearcherTools:
                  "case_sensitive": {"type": "boolean"}}, ("query",))
             tools.extend(self.registry[name] for name in ("ls", "read_file", "write_file", "edit_file"))
             add("run_diagnostic", "Run Python for environment probes, setup, tests or debugging. "
-                "Logs and outputs are recorded apart from the scientific experiment ledger.",
+                "Logs and outputs are recorded apart from the scientific experiment ledger. "
+                "Pass wait=false for long setup/analysis tasks to run in the background and poll with read_evidence.",
                 self.engineering.run, ("diagnostic.run", "workspace.read"),
                 {"purpose": string, "entrypoint": string, "files": strings, "args": strings, "timeout_seconds": integer,
-                 "kind": {"enum": ["environment", "setup", "test", "debug", "analysis"]}}, ("purpose", "entrypoint"))
+                 "kind": {"enum": ["environment", "setup", "test", "debug", "analysis"]}, "wait": {"type": "boolean"}},
+                ("purpose", "entrypoint"))
             if "submit_experiment" in self.registry and self.system.modules.has_capability("experiment.execution"):
                 add("run_experiment", "Freeze and run a workspace Python experiment. Include only its source dependencies "
                     "in files. Optionally attach a checker, registered inputs, or outputs from previous formal runs. "

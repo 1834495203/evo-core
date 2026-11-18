@@ -4,6 +4,8 @@ import json
 import os
 import re
 import subprocess
+import sys
+import threading
 import time
 from uuid import uuid4
 
@@ -19,8 +21,40 @@ class EngineeringRuns:
         self.python = python_executable
         self.root = ctx.research_system.root / "engineering"
         self.artifacts = ctx.research_system.artifacts
+        self._io_lock = threading.Lock()
 
-    def run(self, purpose, entrypoint, files=None, args=None, timeout_seconds=30, kind="debug"):
+    def _finalize(self, root, workspace, record, manifest, started):
+        logs = {name: f"artifact:{self.artifacts.put((root / name).read_bytes())}"
+                for name in ("stdout.log", "stderr.log")}
+        outputs = [p.relative_to(workspace).as_posix() for p in (workspace / "outputs").rglob("*")
+                   if p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(workspace)]
+        record.update(finished_at=now(), duration_seconds=round(time.monotonic() - started, 3),
+                      logs=logs, outputs=outputs)
+        if record["status"] != "succeeded":
+            stderr = (root / "stderr.log").read_bytes()[-8000:].decode("utf-8", errors="replace")
+            record["failure"] = failure_feedback(
+                stderr, error=record.get("error", ""), python=self.python, cwd=str(workspace),
+                files=manifest, logs=logs, returncode=record.get("returncode"),
+            )
+        self.save(root, record)
+        self.ctx.emit_event("diagnostic_finished", diagnostic_id=record["id"], status=record["status"])
+
+    def save(self, root, record):
+        with self._io_lock:
+            temporary = root / "record.tmp"
+            temporary.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(temporary, root / "record.json")
+
+    def wait_for(self, run_ids, timeout_seconds=120):
+        deadline = time.monotonic() + max(0, min(600, int(timeout_seconds)))
+        targets = [rid.removeprefix("diagnostic:") for rid in run_ids]
+        while True:
+            records = [self.read(rid) for rid in targets]
+            if not any(r.get("status") == "running" for r in records) or time.monotonic() >= deadline:
+                return records
+            time.sleep(0.05)
+
+    def run(self, purpose, entrypoint, files=None, args=None, timeout_seconds=30, kind="debug", wait=True):
         if not purpose.strip() or not entrypoint.endswith(".py"):
             raise ValueError("A diagnostic needs a purpose and a Python entry point")
         if kind not in {"environment", "setup", "test", "debug", "analysis"}:
@@ -39,7 +73,8 @@ class EngineeringRuns:
         workspace = root / "workspace"
         self.artifacts.materialize(manifest, workspace)
         command = [self.python, entrypoint, *(args or [])]
-        timeout = min(max(1, timeout_seconds), 120)
+        max_timeout = 600 if kind in {"setup", "analysis"} else 300
+        timeout = min(max(1, timeout_seconds), max_timeout)
         wall_limit = self.ctx.config.plugins.budget.max_wall_seconds
         if self.ctx.config.plugins.budget.enabled and wall_limit is not None:
             timeout = min(timeout, max(1, wall_limit - (time.time() - self.ctx.state.started_at)))
@@ -49,14 +84,35 @@ class EngineeringRuns:
         self.save(root, record)
         self.ctx.emit_event("diagnostic_started", diagnostic_id=run_id, diagnostic_kind=kind)
         started = time.monotonic()
-        with (root / "stdout.log").open("wb") as stdout, (root / "stderr.log").open("wb") as stderr:
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8",
+               "PYTHONUTF8": "1", "MPLBACKEND": "Agg"}
+        for key in ("OPENAI_API_KEY", "CUSTOM_OPENAI_API_KEY", "DEEPSEEK_API_KEY"):
+            env.pop(key, None)
+        popen_kwargs = {
+            "cwd": workspace,
+            "env": env,
+            "start_new_session": os.name != "nt",
+            "stdin": subprocess.DEVNULL,
+        }
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+
+        stdout = (root / "stdout.log").open("wb")
+        stderr = (root / "stderr.log").open("wb")
+        try:
+            proc = subprocess.Popen(command, stdout=stdout, stderr=stderr, **popen_kwargs)
+        except OSError as exc:
+            stdout.close()
+            stderr.close()
+            record.update(status="failed", error=str(exc))
+            self._finalize(root, workspace, record, manifest, started)
+            return {k: v for k, v in record.items() if k not in {"manifest", "command"}} | {
+                "reference": f"diagnostic:{run_id}",
+                "stdout_tail": self.tail(root / "stdout.log"), "stderr_tail": self.tail(root / "stderr.log"),
+            }
+
+        def _await_and_finalize():
             try:
-                env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8",
-                       "PYTHONUTF8": "1", "MPLBACKEND": "Agg"}
-                for key in ("OPENAI_API_KEY", "CUSTOM_OPENAI_API_KEY", "DEEPSEEK_API_KEY"):
-                    env.pop(key, None)
-                proc = subprocess.Popen(command, cwd=workspace, env=env, stdout=stdout, stderr=stderr,
-                                        start_new_session=os.name != "nt", stdin=subprocess.DEVNULL)
                 try:
                     returncode = proc.wait(timeout=timeout)
                 except subprocess.TimeoutExpired:
@@ -67,22 +123,25 @@ class EngineeringRuns:
                     record.update(status="timed_out", error=f"Exceeded {timeout:.1f} seconds")
                 else:
                     record.update(status="succeeded" if returncode == 0 else "failed", returncode=returncode)
-            except OSError as exc:
-                record.update(status="failed", error=str(exc))
-        logs = {name: f"artifact:{self.artifacts.put((root / name).read_bytes())}"
-                for name in ("stdout.log", "stderr.log")}
-        outputs = [p.relative_to(workspace).as_posix() for p in (workspace / "outputs").rglob("*")
-                   if p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(workspace)]
-        record.update(finished_at=now(), duration_seconds=round(time.monotonic() - started, 3),
-                      logs=logs, outputs=outputs)
-        if record["status"] != "succeeded":
-            stderr = (root / "stderr.log").read_bytes()[-8000:].decode("utf-8", errors="replace")
-            record["failure"] = failure_feedback(
-                stderr, error=record.get("error", ""), python=self.python, cwd=str(workspace),
-                files=manifest, logs=logs, returncode=record.get("returncode"),
-            )
-        self.save(root, record)
-        self.ctx.emit_event("diagnostic_finished", diagnostic_id=run_id, status=record["status"])
+            finally:
+                stdout.close()
+                stderr.close()
+            self._finalize(root, workspace, record, manifest, started)
+
+        if not wait:
+            threading.Thread(target=_await_and_finalize, daemon=True).start()
+            return {
+                "id": run_id,
+                "kind": kind,
+                "purpose": purpose,
+                "status": "running",
+                "study_id": self.ctx.study_id,
+                "timeout_seconds": timeout,
+                "reference": f"diagnostic:{run_id}",
+                "note": "Running in background; poll status with read_evidence(reference='diagnostic:" + run_id + "').",
+            }
+
+        _await_and_finalize()
         return {k: v for k, v in record.items() if k not in {"manifest", "command"}} | {
             "reference": f"diagnostic:{run_id}",
             "stdout_tail": self.tail(root / "stdout.log"), "stderr_tail": self.tail(root / "stderr.log"),
@@ -98,22 +157,20 @@ class EngineeringRuns:
             fh.seek(max(0, path.stat().st_size - 800))
             return fh.read().decode("utf-8", errors="replace")
 
-    @staticmethod
-    def save(root, record):
-        temporary = root / "record.tmp"
-        temporary.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(temporary, root / "record.json")
-
     def read(self, run_id, file_path="", offset=0, max_chars=2000):
         if not re.fullmatch("diag_[a-f0-9]{12}", run_id):
             raise ValueError("Invalid diagnostic reference")
         root = self.root / run_id
-        record = json.loads((root / "record.json").read_text(encoding="utf-8"))
+        with self._io_lock:
+            record = json.loads((root / "record.json").read_text(encoding="utf-8"))
         if record["study_id"] != self.ctx.study_id:
             raise ValueError("Diagnostic belongs to another study")
         if not file_path:
             if record["status"] in {"failed", "timed_out"} and "failure" not in record:
                 record["failure"] = self.failure(record)
+            if record["status"] == "running":
+                record["stdout_tail"] = self.tail(root / "stdout.log") if (root / "stdout.log").is_file() else ""
+                record["stderr_tail"] = self.tail(root / "stderr.log") if (root / "stderr.log").is_file() else ""
             return record
         if file_path in record.get("logs", {}):
             data = self.artifacts.read(record["logs"][file_path].removeprefix("artifact:"))
@@ -136,7 +193,8 @@ class EngineeringRuns:
         paths = sorted(self.root.glob("diag_*/record.json"), key=lambda p: p.stat().st_mtime, reverse=True)
         results = []
         for path in paths:
-            record = json.loads(path.read_text(encoding="utf-8"))
+            with self._io_lock:
+                record = json.loads(path.read_text(encoding="utf-8"))
             if record["study_id"] != self.ctx.study_id:
                 continue
             item = {k: record[k] for k in ("id", "kind", "purpose", "status")} | {

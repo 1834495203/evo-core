@@ -39,11 +39,12 @@ plugins:
 
   compactor:
     enabled: true
-    context_limit_tokens: 96000
-    trigger_ratio: 0.72
-    edit_ratio: 0.50
-    keep_recent_messages: 10
-    keep_recent_tools: 5
+    context_limit_tokens: 128000
+    trigger_ratio: 0.82
+    edit_ratio: 0.65
+    keep_recent_messages: 14
+    keep_recent_tools: 12
+    min_clear_tokens: 8000
     max_tool_result_chars: 12000
 
   literature:
@@ -53,7 +54,7 @@ plugins:
 
   harness:
     enabled: true
-    max_experiments: 16
+    max_experiments: 24
     max_parallel_workers: 2
     executor: local
     mlflow_tracking_uri: null

@@ -24,12 +24,13 @@ class BudgetPluginConfig:
 @dataclass
 class CompactorPluginConfig:
     enabled: bool = True
-    context_limit_tokens: int = 96_000
-    trigger_ratio: float = 0.72
-    keep_recent_messages: int = 10
+    context_limit_tokens: int = 128_000
+    trigger_ratio: float = 0.82
+    keep_recent_messages: int = 14
     max_tool_result_chars: int = 12_000
-    edit_ratio: float = 0.50
-    keep_recent_tools: int = 5
+    edit_ratio: float = 0.65
+    keep_recent_tools: int = 12
+    min_clear_tokens: int = 8_000
 
 
 @dataclass

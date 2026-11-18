@@ -127,7 +127,16 @@ class ContextCompactorPlugin(BasePlugin):
         if state.metadata.get("budget_stop_requested") or state.metadata.get("user_pause_requested"):
             return outgoing
         if estimated >= int(ccfg.context_limit_tokens * ccfg.edit_ratio):
-            changed = self._clear_old_output(state, ctx)
+            min_clear = min(
+                max(1, int(getattr(ccfg, "min_clear_tokens", 8000))),
+                max(1, int(ccfg.context_limit_tokens * 0.12)),
+            )
+            near_compact = estimated >= int(ccfg.context_limit_tokens * max(ccfg.edit_ratio, ccfg.trigger_ratio - 0.05))
+            changed = self._clear_old_output(
+                state,
+                ctx,
+                min_savings_tokens=0 if near_compact else min_clear,
+            )
             if changed:
                 ctx.emit_event("context_tools_cleared", messages=changed, prev_tokens=estimated)
                 outgoing = self._recent_messages(state, header, ctx)
@@ -144,17 +153,26 @@ class ContextCompactorPlugin(BasePlugin):
         reasoning_chars = sum(len(m.get("reasoning_content") or "") for m in messages)
         return approximate_tokens(messages) + int(reasoning_chars / 3.5) + state.metadata.get("tool_schema_tokens", 0)
 
-    def _clear_old_output(self, state, ctx):
+    def _clear_old_output(self, state, ctx, *, min_savings_tokens: int = 0):
         keep = max(0, ctx.config.plugins.compactor.keep_recent_tools)
         protected = {"record_note", "run_experiment", "verify_experiment"}
         indices = [i for i, msg in enumerate(state.messages)
                    if msg["role"] == "tool" and msg.get("name") not in protected]
-        changed = 0
+        eligible = []
+        est_saved_tokens = 0
         for i in (indices[:-keep] if keep else indices):
             msg = state.messages[i]
             content = str(msg.get("content") or "")
             if len(content) <= 700 or content.startswith("[Archived tool output]"):
                 continue
+            eligible.append(i)
+            est_saved_tokens += max(0, len(content) - 300) // 4
+        if not eligible or (min_savings_tokens > 0 and est_saved_tokens < min_savings_tokens):
+            return 0
+        changed = 0
+        for i in eligible:
+            msg = state.messages[i]
+            content = str(msg.get("content") or "")
             reference = self._archive(ctx, content)
             state.messages[i] = {**msg, "content": f"[Archived tool output] {content[:240]}\nFull output: {reference}"}
             changed += 1
@@ -214,24 +232,32 @@ class ContextCompactorPlugin(BasePlugin):
     def _recent_messages(self, state, header, ctx):
         recent = [dict(message) for message in state.messages]
         last_assistant = next((i for i in range(len(recent) - 1, 0, -1) if recent[i]["role"] == "assistant"), -1)
+        keep_tools = max(2, int(ctx.config.plugins.compactor.keep_recent_tools))
+        tool_call_turns = [
+            idx for idx, msg in enumerate(recent)
+            if idx >= 1 and msg.get("role") == "assistant" and msg.get("tool_calls")
+        ]
+        recent_cutoff = tool_call_turns[-keep_tools] if len(tool_call_turns) > keep_tools else 1
         for i, message in enumerate(recent[1:], start=1):
-            if message["role"] == "tool" and len(str(message.get("content") or "")) > 4000:
+            tool_inline_cap = 12000 if message.get("name") == "read_file" else 4000
+            if message["role"] == "tool" and len(str(message.get("content") or "")) > tool_inline_cap:
                 content = message["content"]
                 message["content"] = f"{content[:1150]}\nFull output: {self._archive(ctx, content)}"
             if i < last_assistant and message["role"] == "assistant":
                 # Historical tool calls retain their id/name, while lengthy code
-                # arguments and reasoning remain in the saved transcript.
+                # arguments beyond the active working window are archived on disk.
                 message.pop("reasoning_content", None)
-                calls = []
-                for call in message.get("tool_calls", []):
-                    args = call["function"].get("arguments", "")
-                    if len(args) > 1300:
-                        reference = self._archive(ctx, args)
-                        call = {**call, "function": {**call["function"],
-                                "arguments": json.dumps({"archived_arguments": reference})}}
-                    calls.append(call)
-                if calls:
-                    message["tool_calls"] = calls
+                if i < recent_cutoff:
+                    calls = []
+                    for call in message.get("tool_calls", []):
+                        args = call["function"].get("arguments", "")
+                        if len(args) > 1300:
+                            reference = self._archive(ctx, args)
+                            call = {**call, "function": {**call["function"],
+                                    "arguments": json.dumps({"archived_arguments": reference})}}
+                        calls.append(call)
+                    if calls:
+                        message["tool_calls"] = calls
                 content = message.get("content") or ""
                 if len(content) > 1500:
                     message["content"] = f"{content[:950]}\nFull turn: {self._archive(ctx, content)}"

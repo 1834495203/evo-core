@@ -33,24 +33,35 @@ class ResearchNotebook:
             source_ids = {n["id"] for n in self.store.snapshot(study_id)["records"] if n["kind"] == "source"}
             if not source_ids.intersection(refs):
                 raise ValueError("A literature review must cite at least one read source")
-        if kind == "decision" and (details.get("choice") not in {"continue", "pivot", "park", "report"}
-                                   or not str(details.get("next_action", "")).strip()):
-            raise ValueError("A decision needs a supported choice and next_action")
-        if kind == "observation" and not refs:
-            raise ValueError("Observations must cite evidence")
-        if kind in {"observation", "decision"} and refs:
-            snapshot = self.store.snapshot(study_id)
-            known_jobs = {job["id"]: job for job in snapshot["jobs"]}
-            known_sources = {
-                n["id"] for n in snapshot["records"]
-                if n["kind"] in {"source", "observation", "hypothesis", "method", "reproduction"}
-            }
-            for ref in refs:
-                if ref in known_jobs:
-                    if kind == "observation" and known_jobs[ref]["status"] not in {"succeeded", "failed"}:
-                        raise ValueError("A queued or running experiment is not an observed result")
-                elif kind == "observation" and ref not in known_sources:
-                    raise ValueError("An observation needs a result, read source or prior observation")
+        if kind == "decision":
+            choice = str(details.get("choice") or "").strip()
+            if not choice:
+                details["choice"] = "continue"
+            elif choice not in {"continue", "pivot", "park", "report"}:
+                raise ValueError("A decision choice must be one of: continue, pivot, park, report")
+            if not str(details.get("next_action", "")).strip():
+                details["next_action"] = text.strip()[:160]
+        if kind == "observation":
+            if not refs:
+                details.setdefault("evidence_status", "document" if details.get("document_ref") else "unlinked")
+            else:
+                snapshot = self.store.snapshot(study_id)
+                known_jobs = {job["id"]: job for job in snapshot["jobs"]}
+                known_records = {
+                    n["id"] for n in snapshot["records"]
+                    if n["kind"] in {
+                        "source", "observation", "hypothesis", "method",
+                        "reproduction", "document", "summary", "review", "decision",
+                    }
+                }
+                for ref in refs:
+                    if ref in known_jobs:
+                        if known_jobs[ref]["status"] not in {"succeeded", "failed"}:
+                            raise ValueError("A queued or running experiment is not an observed result")
+                    elif ref in known_records or ref.startswith(("diag_", "artifact:")):
+                        continue
+                    else:
+                        raise ValueError("An observation needs a result, diagnostic, artifact, read source, or prior note")
         record = ResearchRecord(self.store.next_id("note"), study_id, kind, text, refs, details)
         self.store.append(record, expected_revision=expected_revision)
         return record
