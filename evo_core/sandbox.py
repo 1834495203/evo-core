@@ -90,18 +90,24 @@ def discover_git_bash() -> Path | None:
 
 def discover_science_python_dir(configured: str | None = None) -> Path | None:
     """Locate an optional scientific Python Scripts/bin directory."""
+    script_dir_name = "Scripts" if sys.platform == "win32" else "bin"
     if configured:
         p = Path(configured).expanduser().resolve()
-        if p.is_file():
-            return p.parent
-        if p.is_dir():
-            return p
-    learn_root = Path(__file__).resolve().parents[2]
-    candidate = learn_root / "EvoScientist" / ".runtime" / "science-env" / (
-        "Scripts" if sys.platform == "win32" else "bin"
-    )
-    if candidate.is_dir():
-        return candidate
+        cand_dir = p.parent if p.is_file() else (p if p.is_dir() else None)
+        if cand_dir is not None:
+            if (
+                len(cand_dir.parents) >= 2
+                and cand_dir.parent.name == ".venv"
+                and cand_dir.parents[1].name == "EvoScientist"
+            ):
+                sci_env = cand_dir.parents[1] / ".runtime" / "science-env" / script_dir_name
+                if sci_env.is_dir():
+                    return sci_env
+            return cand_dir
+    for base in Path(__file__).resolve().parents:
+        candidate = base / "EvoScientist" / ".runtime" / "science-env" / script_dir_name
+        if candidate.is_dir():
+            return candidate
     return None
 
 
@@ -201,6 +207,8 @@ class WorkspaceSandbox:
     ) -> None:
         self.workspace = Path(workspace).resolve()
         self.workspace.mkdir(parents=True, exist_ok=True)
+        (self.workspace / "researcher").mkdir(parents=True, exist_ok=True)
+        (self.workspace / "coder").mkdir(parents=True, exist_ok=True)
         self.run_dir = Path(run_dir).resolve() if run_dir else (self.workspace / ".evo_run")
         self.logs_dir = self.run_dir / "tool_logs"
         self.logs_dir.mkdir(parents=True, exist_ok=True)
@@ -376,7 +384,7 @@ class BackgroundProcessManager:
         if err:
             return None, err
 
-        proc_id = uuid.uuid4().hex[:8]
+        proc_id = f"proc-{len(self._procs) + 1}"
         log_path = self.bg_dir / f"{proc_id}.log"
         log_handle = log_path.open("w", encoding="utf-8", errors="replace")
         try:

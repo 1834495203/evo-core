@@ -5,6 +5,8 @@ import json
 import zipfile
 from pathlib import Path
 
+from ..domain import checks_passed
+
 
 def export_bundle(system, study_id: str, destination: Path) -> Path:
     snapshot = system.queries.snapshot(study_id)
@@ -39,16 +41,16 @@ def export_bundle(system, study_id: str, destination: Path) -> Path:
                     out.writestr(prefix + f"checks/{index}/artifacts/" + name, system.artifacts.read(key))
             metrics = (job.get("result") or {}).get("metrics", {})
             for key, value in metrics.items():
-                rows.append([job["id"], job["status"], job.get("validity"), job["spec"]["protocol"],
-                             job["spec"]["seed"], key, json.dumps(value, ensure_ascii=False)])
+                rows.append([job["id"], job["status"], checks_passed(job), job["spec"]["protocol"],
+                             job["spec"]["seed"], key, json.dumps(value, ensure_ascii=False), job["spec"].get("name", "")])
         table = io.StringIO(newline="")
         writer = csv.writer(table)
-        writer.writerow(["job_id", "status", "validity", "protocol", "seed", "metric", "value"])
+        writer.writerow(["job_id", "status", "checks_passed", "protocol", "seed", "metric", "value", "name"])
         writer.writerows(rows)
         out.writestr("metrics.csv", table.getvalue())
         out.writestr("README.md", """# Reproduction bundle
 Read final_report.md and research_history.json for evidence, scope and limitations.
-metrics.csv includes failed/invalid/unverified records; filter by status/validity before comparison.
+metrics.csv includes all recorded runs; inspect checks_passed and research_history.json notes before comparison.
 Each experiments/<id>/job.json contains the original args, seed, protocol, data_version and source hashes.
 To reproduce a run, use an environment matching its archived execution.json, cd to its source/
 directory and run the recorded entrypoint with its recorded arguments (or python -m for module=true).

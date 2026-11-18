@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
 from typing import Any, Callable
-from ..runtime.contracts import Module, Result, Manifest, TaskRef, validate_payload
+from ..runtime.contracts import Module, Result, Manifest, TaskRef, validate_payload, plain
 from ..runtime.host import Host, CallContext, call_scope
 from .adapters import local_manifest, local_exports, validate_legacy
 
@@ -120,6 +120,24 @@ class ModuleRegistry:
     def has_capability(self, name, version=1):
         return name in self._capabilities and self._capabilities[name][1] == version
 
+    def provider(self, capability):
+        """Public provider identity; callers never inspect registry internals."""
+        name, _ = self._capabilities[capability]
+        return self._manifests[name].id
+
+    def is_native_capability(self, capability):
+        return self.has_capability(capability) and self.is_native(self._capabilities[capability][0])
+
+    def supports(self, capability, operation):
+        if not self.has_capability(capability):
+            return False
+        self.get(self._capabilities[capability][0])
+        return (capability, operation) in self._exports
+
+    def options_for(self, capability):
+        name, _ = self._capabilities[capability]
+        return dict(self._factories[name][2])
+
     def service(self, capability, *, actor=None):
         provider = self._capabilities.get(capability)
         if provider is None: raise ValueError(f"Missing capability: {capability}")
@@ -165,9 +183,12 @@ class ModuleRegistry:
                            capability=capability, operation=operation)
             try:
                 validate_payload(export.input_schema, arguments)
+                denied = None
+                if self.host.capability_guard:
+                    denied = self.host.capability_guard(capability, operation, arguments)
                 from types import MappingProxyType
-                from .adapters import plain
-                result = export.handler(CallContext(identity, self._contexts[name]), MappingProxyType(plain(arguments)))
+                result = denied if denied is not None else export.handler(
+                    CallContext(identity, self._contexts[name]), MappingProxyType(plain(arguments)))
                 if not isinstance(result, Result):
                     raise ValueError("Capability handlers must return Result")
                 result.validate()
@@ -179,11 +200,15 @@ class ModuleRegistry:
             self.host.emit("capability_end", identity=identity.__dict__, result=result.wire())
             return result
 
-    def native_tools(self):
+    def native_tools(self, reserved=None):
         from ..protocol import ToolDef
         tools = []
         for (cap, operation), (name, export) in self._exports.items():
             if not self.is_native(name) or not export.tool_name: continue
+            if reserved and export.tool_name in reserved:
+                if export.capability != reserved[export.tool_name]:
+                    raise ValueError(f"Tool name is reserved for another capability: {export.tool_name}")
+                continue
             def call(cap=cap, operation=operation, **arguments):
                 return self.invoke(cap, operation, arguments)
             tools.append(ToolDef(export.tool_name, export.description, export.input_schema, call,
@@ -246,17 +271,20 @@ class ModuleRegistry:
 
     def system_prompt_sections(self, state: Any, ctx: Any) -> list[str]:
         sections: list[str] = []
-        for instance in self._instances.values():
+        for name, instance in self._instances.items():
+            if self.is_native(name): continue
             hook = getattr(instance, "system_prompt_section", None)
             if callable(hook):
                 sec = hook(state, ctx)
                 if sec and str(sec).strip():
                     sections.append(str(sec).strip())
-        return sections
+        from ..application.services import prompt_sections
+        return sections + prompt_sections(self)
 
     def before_model_call(self, state: Any, messages: list[dict], ctx: Any) -> list[dict]:
         current = messages
-        for instance in self._instances.values():
+        for name, instance in self._instances.items():
+            if self.is_native(name): continue
             hook = getattr(instance, "before_model_call", None)
             if callable(hook):
                 current = hook(state, current, ctx)
@@ -266,6 +294,7 @@ class ModuleRegistry:
         from ..protocol import ToolCallDecision
 
         for name, instance in self._instances.items():
+            if self.is_native(name): continue
             hook = getattr(instance, "before_tool_call", None)
             if callable(hook):
                 decision = hook(state, tool_name, arguments, ctx)
@@ -276,7 +305,8 @@ class ModuleRegistry:
         return ToolCallDecision()
 
     def after_tool_call(self, state: Any, tool_name: str, arguments: dict, result: str, ctx: Any) -> None:
-        for instance in self._instances.values():
+        for name, instance in self._instances.items():
+            if self.is_native(name): continue
             hook = getattr(instance, "after_tool_call", None)
             if callable(hook):
                 hook(state, tool_name, arguments, result, ctx)
@@ -286,6 +316,7 @@ class ModuleRegistry:
 
         decisions: list[Any] = []
         for name, instance in self._instances.items():
+            if self.is_native(name): continue
             hook = getattr(instance, "after_agent_finish", None)
             if callable(hook):
                 try:
@@ -328,12 +359,30 @@ def build_modules(root, services, specs=None, *, host=None):
         path = spec.get("factory", f"evo_core.modules.local:{default}" if default else "")
         if not path:
             raise ValueError(f"Additional module {name} needs a factory path")
-        registry.register(name, import_factory(path), requires=spec.get("requires", dependencies),
-                          options=spec.get("options", {}), contract=spec.get("contract", "legacy"))
+        factory = import_factory(path)
+        from ..application.services import native_options
+        options = native_options(factory, spec.get("options", {}), Path(root), registry.host, services)
+        registry.register(name, factory, requires=spec.get("requires", dependencies),
+                          options=options,
+                          contract=spec.get("contract", "native" if hasattr(factory, "manifest") else "legacy"))
     # Validate selected implementations/dependencies at startup, not during research.
     try:
         for item in registry.describe():
             registry.get(item["name"])
+        from ..application.contracts import REQUIRED
+        for capability, operations in REQUIRED.items():
+            if registry.is_native_capability(capability):
+                missing = [op for op in operations if not registry.supports(capability, op)]
+                if missing:
+                    raise ValueError(f"Incomplete capability {capability}: missing operations {missing}")
+        solo = getattr(registry.host, "solo_researcher", False)
+        if solo and registry.has_capability("code.implementation"):
+            raise ValueError("Single-agent mode uses the researcher for implementation; disable the coding provider")
+        registry.host.require_code_review = (registry.host.policy.strict and not solo) or (
+            registry.has_capability("code.implementation") and
+            bool(registry.options_for("code.implementation").get("require_review", False)))
+        if registry.host.require_code_review and registry.is_native_capability("experiment.execution") and not registry.has_capability("code.implementation"):
+            raise ValueError("Reviewed experiment execution requires a code.implementation provider")
     except Exception:
         registry.close()
         raise
@@ -365,8 +414,9 @@ class CapabilityPort:
         def invoke(*args, **kwargs):
             names = list(entry[1].input_schema.get("properties", {}))
             if len(args) > len(names): raise TypeError("Too many positional arguments")
-            from .adapters import plain
-            params = plain({**dict(zip(names, args)), **{k: v for k, v in kwargs.items() if k in names}})
+            positional = dict(zip(names, args))
+            if set(positional).intersection(kwargs): raise TypeError("Argument supplied twice")
+            params = plain({**positional, **kwargs})
             result = self.__registry.invoke(self.__capability, operation, params, actor=self.__actor)
             if result.error: raise RuntimeError(f"{result.error.code}: {result.error.message}")
             return result.data

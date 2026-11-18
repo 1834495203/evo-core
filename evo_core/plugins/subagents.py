@@ -150,7 +150,7 @@ class SubagentsPlugin(BasePlugin):
         contexts = registry.service("conversation.context", actor="host") if registry and registry.has_capability("conversation.context") else None
         tracer = registry.service("observability.trace") if registry and registry.has_capability("observability.trace") else None
         session_key = active_state.run_id
-        history = contexts.load(session_key, role) if contexts else []
+        history = contexts.load(session=session_key, role=role) if contexts else []
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_msg}, *history,
                                         {"role": "user", "content": instruction}]
 
@@ -166,14 +166,14 @@ class SubagentsPlugin(BasePlugin):
         for step in (range(max_child_calls) if max_child_calls is not None else count()):
             if active_state.metadata.get("user_pause_requested"):
                 if contexts:
-                    contexts.save(session_key, role, messages[1:])
+                    contexts.save(session=session_key, role=role, messages=messages[1:])
                 return f"[{role} sub-agent stopped by user pause]"
             if budget_plugin.enabled(ctx.config):
                 budget_plugin.before_model_call(active_state, messages, ctx)
                 if active_state.metadata.get("budget_stop_requested"):
                     reason = active_state.metadata.get("budget_stop_reason", "Budget limit reached")
                     if contexts:
-                        contexts.save(session_key, role, messages[1:])
+                        contexts.save(session=session_key, role=role, messages=messages[1:])
                     ctx.emit_event("subagent_end", role=role, calls=step, budget_stopped=True)
                     return f"[{role} sub-agent stopped by budget: {reason}]"
 
@@ -182,19 +182,32 @@ class SubagentsPlugin(BasePlugin):
                     active_state.input_tokens += getattr(cresp, "input_tokens", 0)
                     active_state.output_tokens += getattr(cresp, "output_tokens", 0)
 
-                messages[:] = contexts.edit_and_compact(
-                    session_key,
-                    role,
-                    messages,
-                    llm_client=ctx.llm_client,
-                    model=ctx.config.effective_aux_model(),
-                    context_limit_tokens=ctx.config.plugins.compactor.context_limit_tokens,
-                    compact_fraction=ctx.config.plugins.compactor.trigger_ratio,
-                    keep_recent_messages=ctx.config.plugins.compactor.keep_recent_messages,
-                    workspace_files=files_sample,
-                    todos=active_state.todos,
-                    on_compact=_on_sub_compact,
-                )
+                if registry.is_native_capability("conversation.context"):
+                    compacted = contexts.edit_and_compact(
+                        session=session_key, role=role, messages=messages,
+                        model=ctx.config.effective_aux_model(),
+                        context_limit_tokens=ctx.config.plugins.compactor.context_limit_tokens,
+                        compact_fraction=ctx.config.plugins.compactor.trigger_ratio,
+                        keep_recent_messages=ctx.config.plugins.compactor.keep_recent_messages,
+                        workspace_files=files_sample, todos=active_state.todos)
+                    messages[:] = compacted["messages"]
+                    for event in compacted.get("compactions", []):
+                        active_state.input_tokens += event.get("input_tokens", 0)
+                        active_state.output_tokens += event.get("output_tokens", 0)
+                else:
+                    messages[:] = contexts.edit_and_compact(
+                        session_key,
+                        role,
+                        messages,
+                        llm_client=ctx.llm_client,
+                        model=ctx.config.effective_aux_model(),
+                        context_limit_tokens=ctx.config.plugins.compactor.context_limit_tokens,
+                        compact_fraction=ctx.config.plugins.compactor.trigger_ratio,
+                        keep_recent_messages=ctx.config.plugins.compactor.keep_recent_messages,
+                        workspace_files=files_sample,
+                        todos=active_state.todos,
+                        on_compact=_on_sub_compact,
+                    )
 
             t0 = time.perf_counter()
             from contextlib import nullcontext
@@ -254,7 +267,7 @@ class SubagentsPlugin(BasePlugin):
                 final = resp.content or "(no response)"
                 ctx.emit_event("subagent_end", role=role, calls=step + 1)
                 if contexts:
-                    contexts.save(session_key, role, messages[1:])
+                    contexts.save(session=session_key, role=role, messages=messages[1:])
                 return f"[{role} sub-agent completed in {step + 1} call(s)]\n\n{final}"
             for tc in resp.tool_calls:
                 if tc.parse_error or tc.name not in child_tools:
@@ -281,7 +294,7 @@ class SubagentsPlugin(BasePlugin):
                     except Exception as exc:
                         out = f"[TOOL ERROR] {tc.name}: {exc}"
                 if contexts and hasattr(contexts, "offload_tool_output"):
-                    out = contexts.offload_tool_output(session_key, role, tc.name, out, max_chars=12_000)
+                    out = contexts.offload_tool_output(session=session_key, role=role, tool_name=tc.name, content=out, max_chars=12_000)
                 elif len(out) > 12_000:
                     out = out[:6000] + "\n...[truncated]...\n" + out[-4000:]
                 messages.append(
@@ -289,7 +302,7 @@ class SubagentsPlugin(BasePlugin):
                 )
 
         if contexts:
-            contexts.save(session_key, role, messages[1:])
+            contexts.save(session=session_key, role=role, messages=messages[1:])
         ctx.emit_event("subagent_end", role=role, calls=max_child_calls, truncated=True)
         return f"[{role} sub-agent hit max_child_calls={max_child_calls}]\n\n{final}"
 

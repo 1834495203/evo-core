@@ -193,3 +193,94 @@ def test_concurrent_artifact_publication_preserves_complete_original_bytes(tmp_p
     assert len(set(keys)) == 1
     assert system.artifacts.read(keys[0]) == raw
     assert not list(system.artifacts.root.glob(".tmp-*"))
+
+
+def test_input_jobs_stage_read_only_outputs_without_rearchiving_and_update_progress(tmp_path):
+    system = build_system(tmp_path / "system")
+    study = system.controller.create("Upstream to downstream handoff")
+    src = tmp_path / "source"
+    src.mkdir()
+    (src / "producer.py").write_text(
+        "import json\nfrom pathlib import Path\n"
+        "Path('outputs').mkdir(exist_ok=True)\n"
+        "Path('outputs/raw.csv').write_text('x\\n10\\n20\\n', encoding='utf-8')\n"
+        "Path('outputs/metrics.json').write_text(json.dumps({'n': 2}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    (src / "analyze.py").write_text(
+        "import json\nfrom pathlib import Path\n"
+        "manifest = json.loads(Path('inputs/input_jobs.json').read_text(encoding='utf-8'))\n"
+        "jid = manifest['jobs'][0]['job_id']\n"
+        "assert Path(f'inputs/{jid}/raw.csv').read_text(encoding='utf-8') == Path(f'results/{jid}/raw.csv').read_text(encoding='utf-8')\n"
+        "lines = [int(x) for x in Path('outputs/raw.csv').read_text(encoding='utf-8').splitlines()[1:]]\n"
+        "Path('outputs').mkdir(exist_ok=True)\n"
+        "Path('outputs/summary.txt').write_text(f'sum={sum(lines)}', encoding='utf-8')\n"
+        "Path('outputs/metrics.json').write_text(json.dumps({'sum': sum(lines)}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    up_spec = ExperimentSpec("Produce data", str(src), ("producer.py",), "producer.py", "p1", "d1")
+    up_job = system.harness.submit(study.id, 1, up_spec, "up")
+    up_done = system.worker("w1").run_once()
+    assert up_done.status == "succeeded"
+
+    prog = system.queries.progress(study.id)
+    assert prog["stage_summary"]["inferred_stage"] == "experimenting"
+    assert prog["stage_summary"]["experiments_by_status"]["succeeded"] == 1
+
+    down_spec = ExperimentSpec(
+        "Analyze upstream",
+        str(src),
+        ("analyze.py",),
+        "analyze.py",
+        "p2",
+        "d1",
+        input_jobs=(up_done.id,),
+    )
+    down_job = system.harness.submit(study.id, 1, down_spec, "down")
+    down_done = system.worker("w2").run_once()
+    assert down_done.status == "succeeded", down_done.result
+    assert down_done.result["metrics"] == {"sum": 30}
+    assert "outputs/summary.txt" in down_done.result["artifacts"]
+    assert f"results/{up_done.id}/raw.csv" not in down_done.result["artifacts"]
+
+    (src / "fail_check.py").write_text(
+        "import json\nfrom pathlib import Path\n"
+        "Path('outputs').mkdir(exist_ok=True)\n"
+        "Path('outputs/checks.json').write_text(json.dumps({'checks': [{'name': 'ok', 'passed': False}]}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    bad_up = system.harness.submit(study.id, 1, ExperimentSpec("Bad check", str(src), ("producer.py", "fail_check.py"),
+                                                                "producer.py", "p1", "d1", check_entrypoint="fail_check.py"), "up-bad")
+    bad_done = system.worker("w3").run_once()
+    assert bad_done.status == "succeeded" and bad_done.checks[0]["passed"] is False
+    bad_spec = ExperimentSpec("Bad input", str(src), ("analyze.py",), "analyze.py", "p2", "d1", input_jobs=(bad_done.id,))
+    with pytest.raises(ValueError, match="failed verification checks"):
+        system.harness.submit(study.id, 1, bad_spec, "bad")
+
+
+def test_output_archive_limit_preserves_metrics_and_records_overflow(tmp_path):
+    from evo_core.system.experiments.worker import LocalPythonWorker
+
+    system = build_system(tmp_path / "system")
+    study = system.controller.create("Large artifact resilience")
+    src = tmp_path / "source"
+    src.mkdir()
+    (src / "big.py").write_text(
+        "import json\nfrom pathlib import Path\n"
+        "Path('outputs').mkdir(exist_ok=True)\n"
+        "Path('outputs/huge_dump.bin').write_bytes(b'x' * 4096)\n"
+        "Path('outputs/metrics.json').write_text(json.dumps({'ok': True}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    spec = ExperimentSpec("Write oversized dump", str(src), ("big.py",), "big.py", "p1", "d1")
+    system.harness.submit(study.id, 1, spec, "big")
+    worker = LocalPythonWorker(system.store, system.artifacts, system.root / "executions", "w-small", max_archive_bytes=1024)
+    done = worker.run_once()
+    assert done is not None
+    assert done.status == "succeeded"
+    assert done.result["metrics"] == {"ok": True}
+    assert "outputs/metrics.json" in done.result["artifacts"]
+    assert "outputs/huge_dump.bin" not in done.result["artifacts"]
+    overflow = json.loads(system.artifacts.read(done.result["artifacts"]["outputs/_archive_overflow.json"]).decode("utf-8"))
+    assert overflow["limit_bytes"] == 1024
+    assert overflow["skipped_files"][0]["path"] == "outputs/huge_dump.bin"

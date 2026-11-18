@@ -2,6 +2,7 @@
 # Set max_calls: null and max_wall_seconds: null for unbounded autonomous runs.
 
 model: deepseek-flash
+researcher_tools: single
 auxiliary_model: null          # defaults to model when null
 base_url: null                 # falls back to OPENAI_BASE_URL / .env
 api_key: null                  # falls back to OPENAI_API_KEY / .env
@@ -16,15 +17,12 @@ workspace: ./workspace
 strict_roles: true             # host enforces permissions across all tool entry points
 role_permissions: {}           # optional explicit grants per researcher/coder/qa role
 modules:
-  literature: {enabled: true}
-  notebook: {enabled: true}
-  coding:
-    enabled: true
-    factory: evo_core.modules.openhands:coding_factory
-    options: {require_review: true}
-  experiments: {enabled: true, requires: [coding]}
-  context: {enabled: true}
-  tracing: {enabled: true}
+  literature: {enabled: true, contract: native, factory: evo_core.modules.native:literature_factory}
+  notebook: {enabled: true, contract: native, factory: evo_core.modules.native:notebook_factory}
+  coding: {enabled: false}
+  experiments: {enabled: true, contract: native, factory: evo_core.modules.native:experiments_factory}
+  context: {enabled: true, contract: native, factory: evo_core.modules.native:context_factory}
+  tracing: {enabled: true, contract: native, factory: evo_core.modules.native:tracing_factory}
 run_dir: ./run_meta
 science_python: null           # optional path to science python Scripts/bin dir
 dangerous_mode: false
@@ -43,7 +41,9 @@ plugins:
     enabled: true
     context_limit_tokens: 96000
     trigger_ratio: 0.72
+    edit_ratio: 0.50
     keep_recent_messages: 10
+    keep_recent_tools: 5
     max_tool_result_chars: 12000
 
   literature:
@@ -64,7 +64,7 @@ plugins:
     enforce_test_before_sweep: true
 
   subagents:
-    enabled: false            # OpenHands owns the coding agent; no local delegate_task fallback
+    enabled: false
     max_child_calls: 25
     roles: [coder]
 

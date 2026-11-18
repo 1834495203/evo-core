@@ -32,7 +32,7 @@ def main():
             "Handoff run: purpose=integration-smoke, entrypoint=src/run.py, protocol=twice-21-v1, "
             "data_version=synthetic-v1, check_entrypoint=src/check.py, metrics_path=outputs/metrics.json, "
             "check_runner=checks_json. List all four files and test_paths=[tests/test_value.py]."))
-        implemented = call("implement_coding_task", task_id=task["id"])
+        implemented = call("implement_coding_task", task_id=task["id"], wait=True)
         sid = implemented["submissions"][0]
         receipt = call("test_code_submission", submission_id=sid)
         if not receipt["passed"]:
@@ -41,7 +41,7 @@ def main():
              notes="Integration fixture reviewed: unit assertions and declared output/check contract.")
         result = call("submit_experiment", code_submission_id=sid, purpose="integration-smoke",
                       entrypoint="src/run.py", protocol="twice-21-v1", data_version="synthetic-v1")
-        if result["status"] != "succeeded" or result["validity"] != "verified":
+        if result["status"] != "succeeded" or result.get("checks_passed") is not True:
             raise RuntimeError(json.dumps(result))
         summary = {"backend": "aider", "submission_id": sid, "experiment": result,
                    "model_calls_by_actor": session.kernel.llm.counts_snapshot()}

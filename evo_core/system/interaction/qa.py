@@ -18,8 +18,8 @@ the main research agent.
 Rules:
 1. Rely ONLY on the provided research snapshot and the read-only tools (`get_experiment_detail`,
    `list_notes_by_kind`, `read_workspace_file`). Never invent numbers, papers, or plans.
-2. Always mention the snapshot timestamp (`as_of`) and cite concrete IDs (`exp_*`, `note_*`, `cmd_*`).
-3. Clearly distinguish `verified` vs `unverified` vs `invalid` experiments and completed vs running jobs.
+2. Always mention the snapshot timestamp (`as_of`), prefer experiment names when present, and preserve concrete IDs (`exp_*`, `note_*`, `cmd_*`) for provenance.
+3. Clearly distinguish completed vs running jobs, automated check pass/fail status, and agent-recorded experiment notes/limitations.
 4. Keep answers clear, direct, and concise in the user's language.
 """
 
@@ -52,12 +52,9 @@ class CompanionQAAgent:
         study = progress["study"]
         exps = progress["experiments"]
         by_status: dict[str, int] = {}
-        by_validity: dict[str, int] = {}
         for exp in exps:
             st = str(exp.get("status", "unknown"))
-            val = str(exp.get("validity", "unverified"))
             by_status[st] = by_status.get(st, 0) + 1
-            by_validity[val] = by_validity.get(val, 0) + 1
 
         lines = [
             f"Study ID: {study['id']} (as_of={progress['as_of']}, event_cursor={progress['event_cursor']})",
@@ -65,16 +62,19 @@ class CompanionQAAgent:
             f"Status: {study['status']} | Phase: {study['phase']} | Plan v{study['plan_version']}",
             f"Acceptance: {study['acceptance']} | Scientific Outcome: {study['scientific_outcome']}",
             f"Next Planned Action: {study['next_action']}",
-            f"Experiments ({len(exps)}/{study['max_experiments']}): by_status={by_status}, by_validity={by_validity}",
+            f"Experiments ({len(exps)}/{study['max_experiments']}): by_status={by_status}",
         ]
         if exps:
             lines.append("Recent Experiments:")
             for exp in exps[-6:]:
                 metrics = (exp.get("result") or {}).get("metrics") or {}
                 err = (exp.get("result") or {}).get("error") or ""
+                chk = exp.get("checks_passed")
+                chk_tag = "checks=passed" if chk is True else ("checks=failed" if chk is False else "checks=none")
+                note_summary = f" | notes={'; '.join(exp.get('notes') or [])}" if exp.get("notes") else ""
                 lines.append(
-                    f"  - {exp['id']} [{exp['status']} / {exp.get('validity', 'unverified')}] "
-                    f"{exp['purpose']} | metrics={metrics}" + (f" | err={err}" if err else "")
+                    f"  - {exp.get('name') or exp['purpose']} ({exp['id']}) [{exp['status']} / {chk_tag}] "
+                    f"{exp['purpose']} | metrics={metrics}" + (f" | err={err}" if err else "") + note_summary
                 )
 
         notes = snapshot.get("records") or []
@@ -99,11 +99,19 @@ class CompanionQAAgent:
 
     def _build_read_tools(self, snapshot: dict[str, Any]) -> dict[str, Any]:
         jobs_by_id = {j["id"]: j for j in snapshot.get("jobs", [])}
+        from ..domain import experiment_name_key
+        jobs_by_name = {experiment_name_key(j["spec"]["name"]): j
+                        for j in jobs_by_id.values() if j["spec"].get("name")}
 
         def get_experiment_detail(job_id: str) -> str:
             job = jobs_by_id.get(job_id)
+            if job is None:
+                try:
+                    job = jobs_by_name.get(experiment_name_key(job_id))
+                except ValueError:
+                    pass
             if not job:
-                return f"Unknown experiment ID: {job_id}"
+                return f"Unknown experiment name or ID: {job_id}"
             payload = dict(job)
             res = job.get("result") or {}
             if self.artifacts and res.get("artifacts", {}).get("stderr.log"):
@@ -140,10 +148,10 @@ class CompanionQAAgent:
                     "type": "function",
                     "function": {
                         "name": "get_experiment_detail",
-                        "description": "Inspect full spec, checks, validity, metrics, and error details of an experiment.",
+                        "description": "Inspect full spec, checks, notes, metrics, and error details of an experiment.",
                         "parameters": {
                             "type": "object",
-                            "properties": {"job_id": {"type": "string"}},
+                            "properties": {"job_id": {"type": "string", "description": "Experiment name or ID in this study snapshot."}},
                             "required": ["job_id"],
                         },
                     },

@@ -29,6 +29,9 @@ class BudgetPlugin(BasePlugin):
         bcfg = ctx.config.plugins.budget
         elapsed = time.time() - state.started_at
         effective_calls = state.model_calls + int(state.metadata.get("subagent_model_calls") or 0)
+        counts = getattr(ctx.llm_client, "counts_snapshot", None)
+        if callable(counts):
+            effective_calls = max(effective_calls, sum(counts().values()))
 
         if bcfg.max_calls is not None and effective_calls >= bcfg.max_calls:
             state.metadata["budget_stop_requested"] = True

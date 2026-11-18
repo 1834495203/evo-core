@@ -1,0 +1,20 @@
+# Native providers using a small model-driven file editor instead of OpenHands.
+# Configure OPENAI_API_KEY / OPENAI_BASE_URL in the environment or project .env.
+model: deepseek-flash
+workspace: ./workspace
+run_dir: ./run_meta
+strict_roles: true
+modules:
+  literature: {contract: native, factory: evo_core.modules.native:literature_factory}
+  notebook: {contract: native, factory: evo_core.modules.native:notebook_factory}
+  coding:
+    contract: native
+    factory: evo_core.modules.native:coding_factory
+    options: {require_review: true, max_iterations: 80}
+  experiments: {contract: native, factory: evo_core.modules.native:experiments_factory}
+  context: {contract: native, factory: evo_core.modules.native:context_factory}
+  tracing: {contract: native, factory: evo_core.modules.native:tracing_factory}
+plugins:
+  literature: {enabled: false}
+  subagents: {enabled: false}
+  harness: {enabled: true, max_parallel_workers: 2, executor: local}

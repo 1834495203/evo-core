@@ -42,6 +42,29 @@ Harness 插件可以整体关闭。启用时，正式测量、校准、试验、
 - 源码快照不能夹带旧 `results/`，避免把旧结果当成本次执行输出。
 - 并行使用同一批次的多个 `wait=false` 提交，随后调用 `poll_experiments`。
 
+## 实验名称与查询
+
+Agent 可在 `submit_experiment` 中自行指定 `name`，例如 `"平稳基线-30种子"`。
+名称支持中文，在同一研究任务内唯一（忽略大小写、首尾空格）；重名会明确报错，不会覆盖已有实验。
+不同研究任务可以使用相同名称。内部 `exp_*` ID、归档目录和证据引用保持稳定。
+
+```python
+submit_experiment(name="平稳基线-30种子", purpose="评估基线误报率",
+                  entrypoint="src/run_baseline.py", protocol="baseline-v1",
+                  data_version="generator-v1", wait=False)
+poll_experiments(experiments=["平稳基线-30种子"], wait_seconds=0)
+annotate_experiment(job_id="平稳基线-30种子", note="观察到相关性增强时误报分散程度变化")
+submit_experiment(name="基线结果分析", purpose="汇总基线结果",
+                  entrypoint="src/analyze.py", protocol="analysis-v1",
+                  data_version="generator-v1", input_jobs=["平稳基线-30种子"])
+```
+
+`verify_experiment`、`invalidate_experiment` 的 `job_id` 及提交时的 `parent_id` 同样支持名称。
+兼容参数 `poll_experiments(job_ids=[...])` 也能接收名称；未知名称会报错。
+笔记 `refs` 和报告中的实验引用可使用名称（在报告中用反引号括起名称）。
+Harness 将引用转换为稳定 ID 保存，结果返回名称及 ID，Dashboard 优先显示名称。
+旧实验没有名称时仍可通过原 ID 操作，并以实验用途作为显示标签。
+
 ## 自主研究与记录
 
 Harness 更新实验执行状态，不自动推进科研阶段。Agent 自主决定何时实验、检索、记录观察或总结，允许连续及并行提交实验。已有结果无需先补笔记或决策才能继续。
@@ -51,7 +74,7 @@ Harness 更新实验执行状态，不自动推进科研阶段。Agent 自主决
 ## 验证和交付
 
 - shell 生成的 JSON/CSV 文件不能替代登记实验。
-- 报告需引用对应 `exp_*`，未知实验 ID 被拒绝；引用的成功实验需经过独立检查。
+- 报告需引用对应实验名称或 `exp_*`；未知实验 ID 被拒绝；引用的成功实验需经过独立检查。
 - 无效和失败实验保留，报告按现有披露规则说明局限。
 - 确实无法实验时，允许明确记录 `inconclusive` 和资源/执行局限；这不等于取得了实验成果。
 - 假设不成立仍可以交付；正确性检查不应要求方法必须胜出。

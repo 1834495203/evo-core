@@ -1,5 +1,9 @@
 # EvoCore module framework
 
+Current default providers are native. See [Module replacement](MODULE_REPLACEMENT.md)
+for the stable business contracts, core-owned authorization and migration limits.
+The broad-context factories described below remain legacy compatibility adapters.
+
 Versioned native manifests, schemas, restricted contexts, permissions and task/reference contracts
 are documented in [Module contracts](MODULE_CONTRACTS.md). The original factories below remain
 compatibility adapters; their broad context is not the interface for new native modules.
@@ -32,7 +36,8 @@ modules:
   notebook: {enabled: true}
   coding:
     enabled: true
-    factory: evo_core.modules.openhands:coding_factory
+    contract: native
+    factory: evo_core.modules.native:openhands_factory
     options: {require_review: true}
   experiments: {enabled: true, requires: [coding]}
   context: {enabled: true}
@@ -78,7 +83,7 @@ directly, forcing real separation between design/review (researcher) and impleme
 The researcher inspects frozen source, approves it via `review_code_submission`, and calls
 `submit_experiment` with `code_submission_id` (inheriting approved `files` and `run` defaults when
 omitted). The default YAML selects the real OpenHands SDK via
-`evo_core.modules.openhands:coding_factory`; see [OpenHands adapter](OPENHANDS_CODER.md).
+`evo_core.modules.native:openhands_factory`; see [OpenHands adapter](OPENHANDS_CODER.md).
 It scans actual source with `prepare_coding_submission` rather than relying on a model-written file manifest.
 Select `evo_core.modules.local:coding_factory` to restore the old local Coder.
 Other third-party agents may replace `CodingModule.implement` or use a runner.

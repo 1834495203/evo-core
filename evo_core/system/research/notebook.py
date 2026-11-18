@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..domain import ResearchRecord, identity
+from ..domain import ResearchRecord
 from ..storage.sqlite import SqliteResearchStore
 
 
@@ -13,13 +13,18 @@ class ResearchNotebook:
         self.store, self.artifacts = store, artifacts
 
     def record(self, study_id: str, kind: str, text: str, refs: tuple[str, ...] = (),
-               details: dict[str, Any] | None = None, *, expected_revision: int | None = None) -> ResearchRecord:
+               details: dict[str, Any] | None = None, *, expected_revision: int | None = None,
+               plan_version: int | None = None) -> ResearchRecord:
         if kind not in {"source", "search", "review", "summary", "protocol", "stage", "report", "question", "reproduction", "observation", "hypothesis", "method", "decision", "limitation", "document"}:
             raise ValueError("Unknown research record kind")
         if not text.strip():
             raise ValueError("A research record needs an explicit statement")
         details = dict(details or {})
-        details["plan_version"] = self.store.get(study_id).plan_version
+        refs = self.store.resolve_experiment_refs(study_id, refs)
+        current_plan = self.store.get(study_id).plan_version
+        if plan_version is not None and (type(plan_version) is not int or not 1 <= plan_version <= current_plan):
+            raise ValueError("Invalid originating plan version")
+        details["plan_version"] = current_plan if plan_version is None else plan_version
         if self.artifacts is not None:
             details["text_hash"] = self.artifacts.put(text.encode("utf-8"))
         if kind in {"review", "summary"} and not refs:
@@ -44,11 +49,9 @@ class ResearchNotebook:
                 if ref in known_jobs:
                     if kind == "observation" and known_jobs[ref]["status"] not in {"succeeded", "failed"}:
                         raise ValueError("A queued or running experiment is not an observed result")
-                    if known_jobs[ref].get("validity") == "invalid" and not details.get("allow_invalid_ref"):
-                        raise ValueError(f"Experiment {ref} is marked invalid and cannot be cited as valid evidence")
                 elif kind == "observation" and ref not in known_sources:
                     raise ValueError("An observation needs a result, read source or prior observation")
-        record = ResearchRecord(identity("note"), study_id, kind, text, refs, details)
+        record = ResearchRecord(self.store.next_id("note"), study_id, kind, text, refs, details)
         self.store.append(record, expected_revision=expected_revision)
         return record
 

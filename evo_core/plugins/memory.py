@@ -26,7 +26,7 @@ class MemoryPlugin(BasePlugin):
         base.mkdir(parents=True, exist_ok=True)
         return base / "observations.jsonl"
 
-    def _load_observations(self, ctx: HookContext) -> list[dict[str, Any]]:
+    def load_observations(self, ctx: HookContext) -> list[dict[str, Any]]:
         path = self._obs_path(ctx)
         if not path.is_file():
             return []
@@ -43,7 +43,7 @@ class MemoryPlugin(BasePlugin):
 
     def system_prompt_section(self, state: RunState, ctx: HookContext) -> str | None:
         mode = ctx.config.plugins.memory.mode
-        rows = self._load_observations(ctx)
+        rows = self.load_observations(ctx)
         if not rows and mode == "lightweight":
             # Key optimization over EvoScientist: zero bloat on cold start!
             return None
@@ -65,12 +65,12 @@ class MemoryPlugin(BasePlugin):
 
     def tools(self, ctx: HookContext) -> list[ToolDef]:
         mode = ctx.config.plugins.memory.mode
-        rows = self._load_observations(ctx)
+        rows = self.load_observations(ctx)
         tools: list[ToolDef] = []
 
         if rows or mode == "full":
             def search_observations(query: str, limit: int = 8) -> str:
-                current = self._load_observations(ctx)
+                current = self.load_observations(ctx)
                 if not current:
                     return "No observations recorded yet."
                 terms = [t for t in re.split(r"\W+", query.lower()) if t]
@@ -90,7 +90,7 @@ class MemoryPlugin(BasePlugin):
                 )
 
             def read_observation(observation_id: str) -> str:
-                for row in self._load_observations(ctx):
+                for row in self.load_observations(ctx):
                     if row.get("id") == observation_id:
                         return json.dumps(row, ensure_ascii=False, indent=2)
                 return f"Observation not found: {observation_id}"

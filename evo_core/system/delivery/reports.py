@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..domain import encode
+from ..domain import checks_passed, encode
 from ..interaction.queries import ResearchQueries
 
 
@@ -27,17 +27,20 @@ class ProgressReportWriter:
                           "```json", encode(record["details"]), "```", ""])
         lines.extend(["## Experiments", ""])
         for job in snapshot["jobs"]:
+            notes = [r["text"] for r in snapshot["records"] if job["id"] in r.get("refs", ())]
             lines.extend([
-                f"### {job['id']} / {job['status']} (validity={job.get('validity', 'unverified')})",
+                f"### {job['spec'].get('name') or job['spec']['purpose']} / {job['status']}",
+                f"Experiment ID: {job['id']}",
                 "",
                 job["spec"]["purpose"],
+                *(["", "Descriptions / notes:", *(f"- {n}" for n in notes)] if notes else []),
                 "",
                 "```json",
                 encode({
                     "plan_version": job["plan_version"],
-                    "validity": job.get("validity", "unverified"),
-                    "invalidated_reason": job.get("invalidated_reason", ""),
+                    "checks_passed": checks_passed(job),
                     "checks": job.get("checks", []),
+                    "notes": notes,
                     "spec": job["spec"],
                     "manifest": job["manifest"],
                     "result": job["result"],

@@ -7,9 +7,9 @@ import pytest
 from evo_core.config import CoreConfig, load_config
 from evo_core.engine import ResearchKernel
 from evo_core.llm import LLMResponse, ToolCallRequest
-from evo_core.modules.adapters import native_factory, configure_host
+from evo_core.modules.adapters import configure_host
 from evo_core.modules.registry import ModuleRegistry, ModuleContext, build_modules
-from evo_core.runtime import Capability, Requirement, Manifest, Module, Export, Result, Error, TaskRef, ObjectRef
+from evo_core.runtime import Capability, Requirement, Manifest, Module, Export, Result, Error, TaskRef, ObjectRef, native_factory
 from evo_core.runtime.host import Policy
 
 OBJECT = {"type": "object"}
@@ -114,7 +114,7 @@ def test_declared_dependencies_do_not_escalate_actor_permissions(tmp_path):
     @native_factory(Manifest("approver", provides=(Capability("approval"),)))
     def approve(ctx):
         def handler(call, args): approved.append(call.identity.actor_id); return Result(data={})
-        return Module(approve.manifest, (Export("approval", "approve", handler, OBJECT, OBJECT, ("code.approve",)),))
+        return Module(approve.manifest, (Export("approval", "approve", handler, OBJECT, OBJECT, ("experiment.submit",)),))
     @native_factory(Manifest("consumer", provides=(Capability("requester"),), requires=(Requirement("approval"),)))
     def consumer(ctx):
         def handler(call, args):
@@ -167,15 +167,17 @@ def test_strict_permissions_without_harness_and_frozen_test_entrypoint(tmp_path)
     def call(name, args, actor="main"):
         return kernel.execute_tool_with_hooks(state, ctx, tools, name, args, actor=actor, return_result=True)
     assert call("execute", {"command": "python -c \"print(1)\"", "purpose": "setup"}).error.code == "permission_denied"
-    assert call("write_file", {"file_path": "src/bypass.py", "content": "x=1"}).error.code == "permission_denied"
-    assert not (Path(cfg.workspace) / "src/bypass.py").exists()
+    assert call("write_file", {"file_path": "coder/bypass.py", "content": "x=1"}).error.code == "permission_denied"
+    assert not (Path(cfg.workspace) / "coder/bypass.py").exists()
+    assert call("write_file", {"file_path": "researcher/helper.py", "content": "x=1"}).status == "completed"
+    assert call("write_file", {"file_path": "researcher/bypass.py", "content": "x=1"}, "subagent:coder").error.code == "permission_denied"
     assert call("write_file", {"file_path": "README.md", "content": "Notes"}).status == "completed"
     assert call("write_file", {"file_path": "test_small.py", "content": "def test_ok():\n    assert 2 + 2 == 4\n"}, "subagent:coder").status == "completed"
-    assert call("review_code_submission", {"submission_id": "fake", "approved": True, "notes": ""}, "subagent:coder").error.code == "permission_denied"
-    task = call("create_coding_task", {"text": "Write test"}).data
-    submission = call("submit_code", {"task_id": task["id"], "files": ["test_small.py"],
+    task = call("create_coding_task", {"text": "Write test", "name": "small-test"}).data
+    submission = call("submit_code", {"task_id": "small-test", "files": ["test_small.py"], "name": "small-sub",
         "run": {"purpose": "pilot", "entrypoint": "test_small.py", "protocol": "p", "data_version": "d"}}, "subagent:coder").data
-    assert call("test_code_submission", {"submission_id": submission["id"]}).data["passed"]
+    assert call("test_code_submission", {"submission_id": "small-sub"}).data["passed"]
+    assert call("review_code_submission", {"submission_id": "small-sub", "approved": True, "notes": "self review"}, "subagent:coder").status == "completed"
     assert state.metadata["tests_executed"] == 1
 
 
@@ -275,7 +277,8 @@ def test_delegated_sdk_runs_as_coder_and_cannot_promote_itself(tmp_path):
         def handler(call, args):
             actors.append(call.identity.actor_id)
             ctx.workspace.write("src/created.py", "x=1")
-            assert not r.host.policy.permits(call.identity.actor_id, ("code.approve",))
+            assert r.host.policy.permits(call.identity.actor_id, ("code.approve",))
+            assert not r.host.policy.permits(call.identity.actor_id, ("experiment.submit",))
             return Result(data={})
         return Module(factory.manifest, (
             Export("sdk.coder", "implement", handler, OBJECT, OBJECT, ("code.request",), execution_role="coder"),

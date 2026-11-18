@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from dataclasses import replace
 
-from ..domain import ExperimentSpec, Job, digest, document, encode, identity
+from ..domain import ExperimentSpec, Job, checks_passed, digest, document, encode, experiment_name
 from ..storage.artifacts import ArtifactStore, relative_path
 from ..storage.sqlite import SqliteResearchStore
 
@@ -38,6 +39,25 @@ class LocalExperimentHarness:
             raise ValueError("Source snapshots cannot include prior experiment outputs")
         if any(not isinstance(arg, str) for arg in spec.args):
             raise ValueError("Experiment arguments must be strings")
+        input_ids = []
+        for input_id in spec.input_jobs:
+            if not isinstance(input_id, str) or not input_id.strip():
+                raise ValueError("input_jobs entries must be non-empty job IDs")
+            try:
+                src_job = self.store.resolve_job(input_id, study_id=study_id)
+            except KeyError as exc:
+                raise ValueError(f"Unknown input job: {input_id}") from exc
+            if src_job.study_id != study_id:
+                raise ValueError(f"Input job {input_id} belongs to another study")
+            if src_job.status != "succeeded":
+                raise ValueError(f"Input job {input_id} has not succeeded (status={src_job.status})")
+            if checks_passed(src_job) is False:
+                raise ValueError(f"Input job {input_id} failed verification checks and cannot be used as input")
+            if src_job.id not in input_ids:
+                input_ids.append(src_job.id)
+        parent = self.store.resolve_job(spec.parent_id, study_id=study_id).id if spec.parent_id else None
+        assets = tuple(dict(a) for a in (spec.data_assets or ()))
+        spec = replace(spec, name=experiment_name(spec.name), input_jobs=tuple(input_ids), parent_id=parent, data_assets=assets)
         manifest = self.artifacts.freeze(Path(spec.source_dir), spec.files)
         if expected_manifest is not None and manifest != expected_manifest:
             raise ValueError("Source changed while freezing the approved submission")
@@ -45,8 +65,11 @@ class LocalExperimentHarness:
         frozen_spec.pop("source_dir")
         fingerprint = digest(encode({"plan_version": plan_version, "spec": frozen_spec,
                                      "manifest": manifest}).encode())
-        job = Job(identity("exp"), study_id, plan_version, request_key, fingerprint, frozen_spec, manifest)
+        job = Job(self.store.next_id("exp", sep="_"), study_id, plan_version, request_key, fingerprint, frozen_spec, manifest)
         return self.store.enqueue(job, expected_revision=expected_revision)
 
     def get(self, job_id: str) -> Job:
-        return self.store.get_job(job_id)
+        return self.resolve(job_id)
+
+    def resolve(self, reference: str, *, study_id: str | None = None) -> Job:
+        return self.store.resolve_job(reference, study_id=study_id)

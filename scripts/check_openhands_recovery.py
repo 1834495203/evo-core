@@ -26,7 +26,7 @@ def main():
     session_root, tree, state = provider.session(task["id"], Path(cfg.workspace))
     marker = tree / "marker.py"
     with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(session.invoke, "implement_coding_task", {"task_id": task["id"]})
+        future = pool.submit(session.invoke, "implement_coding_task", {"task_id": task["id"], "wait": True})
         deadline = time.monotonic() + 120
         while not marker.exists() and not future.done() and time.monotonic() < deadline:
             time.sleep(0.1)
@@ -42,7 +42,7 @@ def main():
     session.close()
     restored = HarnessSession(cfg, "OpenHands cancellation recovery fixture")
     try:
-        result = restored.invoke("implement_coding_task", {"task_id": task["id"], "instruction": (
+        result = restored.invoke("implement_coding_task", {"task_id": task["id"], "wait": True, "instruction": (
             "Continue after an intentional Harness interruption. Preserve marker.py byte-for-byte. "
             "Read existing files and finish the arithmetic package. Missing files must be created "
             "in their real directories; do not restart from a blank workspace.")})

@@ -86,8 +86,16 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="card">
     <h2>Experiments &amp; Verification</h2>
     <table>
-      <thead><tr><th>ID</th><th>Purpose</th><th>Status</th><th>Validity</th><th>Metrics / Error</th></tr></thead>
+      <thead><tr><th>Experiment</th><th>Purpose &amp; Notes</th><th>Status</th><th>Checks</th><th>Metrics / Error</th></tr></thead>
       <tbody id="exp-body"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>Coder Task Queue</h2>
+    <table>
+      <thead><tr><th>Run / Task</th><th>Base Exp</th><th>Status</th><th>Plan / Steps</th><th>Changed Files / Output</th></tr></thead>
+      <tbody id="coding-body"></tbody>
     </table>
   </div>
 
@@ -125,11 +133,26 @@ async function refresh() {
   document.getElementById('next-action').textContent = 'Next: ' + s.next_action;
 
   const tbody = document.getElementById('exp-body');
+  const esc = v => String(v ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
   tbody.innerHTML = data.experiments.map(e => {
-    const valCls = e.validity === 'verified' ? 'ok' : (e.validity === 'invalid' ? 'err' : 'warn');
+    const chkCls = e.checks_passed === true ? 'ok' : (e.checks_passed === false ? 'err' : 'warn');
+    const chkLabel = e.checks_passed === true ? 'passed' : (e.checks_passed === false ? 'failed' : 'unchecked');
+    const notesTxt = (e.notes || []).length ? '<br><small>' + esc((e.notes || []).join(' | ')) + '</small>' : '';
     const detail = (e.result && e.result.error) ? e.result.error : JSON.stringify((e.result && e.result.metrics) || {});
-    return '<tr><td><code>' + e.id + '</code></td><td>' + e.purpose + '</td><td>' + e.status + '</td><td><span class="badge ' + valCls + '">' + e.validity + '</span></td><td><code>' + detail + '</code></td></tr>';
+    return '<tr><td><strong>' + esc(e.name || e.purpose || e.id) + '</strong><br><small><code>' + esc(e.id) + '</code></small></td><td>' + esc(e.purpose) + notesTxt + '</td><td>' + e.status + '</td><td><span class="badge ' + chkCls + '">' + chkLabel + '</span></td><td><code>' + esc(detail) + '</code></td></tr>';
   }).join('');
+
+  const cbody = document.getElementById('coding-body');
+  if (cbody) {
+    cbody.innerHTML = (data.coding_tasks || []).map(c => {
+      const cls = c.status === 'completed' ? 'ok' : ((c.status === 'failed' || c.status === 'cancelled' || c.status === 'interrupted') ? 'err' : 'warn');
+      const stepsText = (c.steps || []).map(st => '[' + (st.status || 'todo') + '] ' + (st.title || '')).join('\\n') || (c.current_step || '-');
+      const filesTxt = (c.changed_files || []).join(', ');
+      const detail = c.error || (c.output || '').slice(0, 200);
+      const outCol = (filesTxt ? ('files: ' + filesTxt + '\\n') : '') + detail;
+      return '<tr><td><strong>' + esc(c.task_id) + '</strong><br><small><code>' + esc(c.coding_run_id) + '</code></small></td><td><code>' + esc(c.base_experiment || '-') + '</code></td><td><span class="badge ' + cls + '">' + esc(c.status) + '</span></td><td><small>' + esc(stepsText) + '</small></td><td><code>' + esc(outCol) + '</code></td></tr>';
+    }).join('') || '<tr><td colspan="5">No coding tasks assigned yet.</td></tr>';
+  }
 
   document.getElementById('notes-list').textContent = (data.recent_notes || []).map(n =>
     '[' + n.kind + '] ' + n.id + ' refs=' + JSON.stringify(n.refs) + '\\n  ' + n.text
@@ -225,8 +248,13 @@ class ResearchDashboardServer:
                         if snap_file.is_file():
                             try:
                                 live = json.loads(snap_file.read_text(encoding="utf-8"))
-                                if isinstance(live, dict) and "runtime" in live:
-                                    prog["runtime"] = live["runtime"]
+                                if isinstance(live, dict):
+                                    if "runtime" in live:
+                                        prog["runtime"] = live["runtime"]
+                                    if "coding_tasks" in live:
+                                        prog["coding_tasks"] = live["coding_tasks"]
+                                    if isinstance(live.get("stage_summary"), dict) and "coding_tasks_by_status" in live["stage_summary"]:
+                                        prog["stage_summary"]["coding_tasks_by_status"] = live["stage_summary"]["coding_tasks_by_status"]
                             except Exception:
                                 pass
                     return self._json_response(200, prog)

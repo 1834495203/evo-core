@@ -1,0 +1,166 @@
+"""Workspace Python checks with their own durable records and no experiment reservation."""
+
+import json
+import os
+import re
+import subprocess
+import time
+from uuid import uuid4
+
+from ..sandbox import _terminate_tree
+from .run_feedback import failure_feedback
+from ..system.domain import now
+from ..system.storage.artifacts import relative_path
+
+
+class EngineeringRuns:
+    def __init__(self, ctx, python_executable):
+        self.ctx = ctx
+        self.python = python_executable
+        self.root = ctx.research_system.root / "engineering"
+        self.artifacts = ctx.research_system.artifacts
+
+    def run(self, purpose, entrypoint, files=None, args=None, timeout_seconds=30, kind="debug"):
+        if not purpose.strip() or not entrypoint.endswith(".py"):
+            raise ValueError("A diagnostic needs a purpose and a Python entry point")
+        if kind not in {"environment", "setup", "test", "debug", "analysis"}:
+            raise ValueError("Unsupported diagnostic kind")
+        entrypoint = relative_path(entrypoint).as_posix()
+        selected = tuple(dict.fromkeys([entrypoint, *(files or [])]))
+        for name in selected:
+            # Match the workspace boundary for agent-authored files.
+            path = self.ctx.sandbox.resolve_path(name)
+            if not path.is_file():
+                raise ValueError(f"Missing diagnostic input: {name}")
+        manifest = self.artifacts.freeze(self.ctx.workspace, selected)
+        run_id = self.run_id(self.ctx.tool_request_key)
+        root = self.root / run_id
+        root.mkdir(parents=True)
+        workspace = root / "workspace"
+        self.artifacts.materialize(manifest, workspace)
+        command = [self.python, entrypoint, *(args or [])]
+        timeout = min(max(1, timeout_seconds), 120)
+        wall_limit = self.ctx.config.plugins.budget.max_wall_seconds
+        if self.ctx.config.plugins.budget.enabled and wall_limit is not None:
+            timeout = min(timeout, max(1, wall_limit - (time.time() - self.ctx.state.started_at)))
+        record = {"id": run_id, "kind": kind, "purpose": purpose, "status": "running",
+                  "command": command, "manifest": manifest, "study_id": self.ctx.study_id,
+                  "started_at": now(), "timeout_seconds": timeout}
+        self.save(root, record)
+        self.ctx.emit_event("diagnostic_started", diagnostic_id=run_id, diagnostic_kind=kind)
+        started = time.monotonic()
+        with (root / "stdout.log").open("wb") as stdout, (root / "stderr.log").open("wb") as stderr:
+            try:
+                env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8",
+                       "PYTHONUTF8": "1", "MPLBACKEND": "Agg"}
+                for key in ("OPENAI_API_KEY", "CUSTOM_OPENAI_API_KEY", "DEEPSEEK_API_KEY"):
+                    env.pop(key, None)
+                proc = subprocess.Popen(command, cwd=workspace, env=env, stdout=stdout, stderr=stderr,
+                                        start_new_session=os.name != "nt", stdin=subprocess.DEVNULL)
+                try:
+                    returncode = proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    _terminate_tree(proc)
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.wait()
+                    record.update(status="timed_out", error=f"Exceeded {timeout:.1f} seconds")
+                else:
+                    record.update(status="succeeded" if returncode == 0 else "failed", returncode=returncode)
+            except OSError as exc:
+                record.update(status="failed", error=str(exc))
+        logs = {name: f"artifact:{self.artifacts.put((root / name).read_bytes())}"
+                for name in ("stdout.log", "stderr.log")}
+        outputs = [p.relative_to(workspace).as_posix() for p in (workspace / "outputs").rglob("*")
+                   if p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(workspace)]
+        record.update(finished_at=now(), duration_seconds=round(time.monotonic() - started, 3),
+                      logs=logs, outputs=outputs)
+        if record["status"] != "succeeded":
+            stderr = (root / "stderr.log").read_bytes()[-8000:].decode("utf-8", errors="replace")
+            record["failure"] = failure_feedback(
+                stderr, error=record.get("error", ""), python=self.python, cwd=str(workspace),
+                files=manifest, logs=logs, returncode=record.get("returncode"),
+            )
+        self.save(root, record)
+        self.ctx.emit_event("diagnostic_finished", diagnostic_id=run_id, status=record["status"])
+        return {k: v for k, v in record.items() if k not in {"manifest", "command"}} | {
+            "reference": f"diagnostic:{run_id}",
+            "stdout_tail": self.tail(root / "stdout.log"), "stderr_tail": self.tail(root / "stderr.log"),
+        }
+
+    @staticmethod
+    def run_id(request_key=None):
+        return f"diag_{request_key[5:17] if request_key else uuid4().hex[:12]}"
+
+    @staticmethod
+    def tail(path):
+        with path.open("rb") as fh:
+            fh.seek(max(0, path.stat().st_size - 800))
+            return fh.read().decode("utf-8", errors="replace")
+
+    @staticmethod
+    def save(root, record):
+        temporary = root / "record.tmp"
+        temporary.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(temporary, root / "record.json")
+
+    def read(self, run_id, file_path="", offset=0, max_chars=2000):
+        if not re.fullmatch("diag_[a-f0-9]{12}", run_id):
+            raise ValueError("Invalid diagnostic reference")
+        root = self.root / run_id
+        record = json.loads((root / "record.json").read_text(encoding="utf-8"))
+        if record["study_id"] != self.ctx.study_id:
+            raise ValueError("Diagnostic belongs to another study")
+        if not file_path:
+            if record["status"] in {"failed", "timed_out"} and "failure" not in record:
+                record["failure"] = self.failure(record)
+            return record
+        if file_path in record.get("logs", {}):
+            data = self.artifacts.read(record["logs"][file_path].removeprefix("artifact:"))
+        else:
+            target = root / "workspace" / relative_path(file_path)
+            if (file_path not in record.get("outputs", []) or target.is_symlink()
+                    or not target.resolve().is_relative_to(root.resolve())):
+                raise ValueError("Unknown diagnostic output")
+            with target.open("rb") as fh:
+                fh.seek(max(0, offset))
+                page = fh.read(max_chars)
+            size = target.stat().st_size
+            return {"content": page.decode("utf-8", errors="replace"), "total_bytes": size,
+                    "next_offset": offset + len(page) if offset + len(page) < size else None}
+        page = data[offset:offset + max_chars]
+        return {"content": page.decode("utf-8", errors="replace"), "total_bytes": len(data),
+                "next_offset": offset + len(page) if offset + len(page) < len(data) else None}
+
+    def recent(self, limit):
+        paths = sorted(self.root.glob("diag_*/record.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        results = []
+        for path in paths:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            if record["study_id"] != self.ctx.study_id:
+                continue
+            item = {k: record[k] for k in ("id", "kind", "purpose", "status")} | {
+                "reference": f"diagnostic:{record['id']}"}
+            if record["status"] in {"failed", "timed_out"}:
+                item["failure"] = record.get("failure") or self.failure(record)
+            results.append(item)
+            if len(results) >= limit:
+                break
+        return results
+
+    def failure(self, record):
+        """Build concise feedback from a durable diagnostic receipt."""
+        stderr = ""
+        logs = record.get("logs") or {}
+        if logs.get("stderr.log", "").startswith("artifact:"):
+            try:
+                stderr = self.artifacts.read(logs["stderr.log"].removeprefix("artifact:"))[-8000:].decode(
+                    "utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+        command = record.get("command") or ()
+        workspace = self.root / record["id"] / "workspace"
+        return failure_feedback(stderr, error=record.get("error", ""),
+                                python=command[0] if command else self.python,
+                                cwd=str(workspace), files=record.get("manifest", {}), logs=logs,
+                                returncode=record.get("returncode"))

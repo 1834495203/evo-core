@@ -6,11 +6,20 @@ from collections.abc import Iterable
 import re
 
 
-def resolve_cited_experiment_ids(report: str, job_ids: Iterable[str]) -> tuple[set[str], set[str]]:
+def resolve_cited_experiment_ids(report: str, job_ids: Iterable[str],
+                                 job_names: dict[str, str] | None = None) -> tuple[set[str], set[str]]:
     known = set(job_ids)
-    tokens = set(re.findall(r"\bexp_[a-f0-9]+\b", report))
     resolved: set[str] = set()
     unknown: set[str] = set()
+    name_spans = []
+    for job_id, name in (job_names or {}).items():
+        if name:
+            mentions = list(re.finditer(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])", report, flags=re.IGNORECASE))
+            if mentions:
+                resolved.add(job_id)
+                name_spans.extend(m.span() for m in mentions)
+    tokens = {m.group() for m in re.finditer(r"\bexp_[a-f0-9]+\b", report)
+              if not any(start <= m.start() and m.end() <= end for start, end in name_spans)}
     for token in tokens:
         if token in known:
             resolved.add(token)
@@ -32,23 +41,33 @@ def pending_interpretations(snapshot: dict) -> list[str]:
             if j["status"] in {"succeeded", "failed"} and j["id"] not in interpreted]
 
 
-def delivery_issues(snapshot: dict, report: str) -> list[str]:
+def cited_source_ids(snapshot: dict, report: str) -> set[str]:
+    return {r["id"] for r in snapshot["records"] if r["kind"] == "source" and (
+        re.search(r"(?<![\w-])" + re.escape(r["id"]) + r"(?![\w-])", report)
+        or (r["details"].get("url") and r["details"]["url"] in report)
+    )}
+
+
+def delivery_issues(snapshot: dict, report: str, *, allow_literature=False) -> list[str]:
     jobs = {j["id"]: j for j in snapshot["jobs"]}
     issues = []
     if not jobs:
+        if allow_literature and cited_source_ids(snapshot, report):
+            return issues
         honest_no_execution = (snapshot["study"]["scientific_outcome"] == "inconclusive"
                                and any(n["kind"] == "limitation" for n in snapshot["records"]))
         if not honest_no_execution:
             issues.append("No registered experiment evidence. Shell-generated result files do not satisfy the harness contract. "
                           "Submit experiments, or explicitly record an inconclusive outcome and the execution limitation.")
         return issues
-    cited, unknown = resolve_cited_experiment_ids(report, jobs.keys())
+    cited, unknown = resolve_cited_experiment_ids(
+        report, jobs.keys(), {key: job["spec"].get("name", "") for key, job in jobs.items()})
     if unknown:
         issues.append(f"Report cites unknown experiment IDs: {sorted(unknown)}.")
     if report and not cited and any(j["status"] == "succeeded" for j in jobs.values()):
-        issues.append("Report must cite the ledger experiment IDs underlying its experimental results.")
+        issues.append("Report must cite the ledger experiment names or IDs underlying its experimental results.")
     for key in sorted(cited & jobs.keys()):
         job = jobs[key]
-        if job["status"] == "succeeded" and job.get("validity", "unverified") == "unverified":
+        if job["status"] == "succeeded" and not job.get("checks"):
             issues.append(f"Cited experiment {key} has not been independently checked. Use verify_experiment.")
     return issues

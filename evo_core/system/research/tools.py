@@ -7,19 +7,24 @@ from .evidence_contract import delivery_issues
 from ..delivery.bundle import export_bundle
 
 
-def archive_tools(ctx):
-    def record_document(kind, text, refs=None, details=None):
+def archive_tools(ctx, *, allow_literature=False):
+    def record_document(kind, text, refs=None, details=None, name=""):
         if kind in {"report", "source", "stage"}:
             raise ValueError("Use archive_research_report, read_paper_fulltext/record_research_note or set_research_focus for this kind")
-        record = ctx.research_system.notebook.record(ctx.study_id, kind, text, tuple(refs or ()), details)
-        if ctx.research_system.modules is not None and ctx.research_system.modules.has("notebook"):
-            try:
-                ctx.research_system.modules.get("notebook").put(
-                    kind, text, record_id=record.id, refs=list(refs or ()), study_id=ctx.study_id, ledger_record_id=record.id
-                )
-            except Exception:
-                pass
-        return json.dumps({"record_id": record.id, "details": record.details}, ensure_ascii=False)
+        doc_details = dict(details or {})
+        clean_name = str(name or doc_details.get("name") or "").strip()
+        if clean_name:
+            snapshot = ctx.research_system.queries.snapshot(ctx.study_id)
+            for existing in snapshot["records"]:
+                existing_name = str((existing.get("details") or {}).get("name") or "").strip()
+                if existing_name and existing_name.casefold() == clean_name.casefold():
+                    raise ValueError(f"Document name already exists in this study: {clean_name!r}")
+            doc_details["name"] = clean_name
+        record = ctx.research_system.notebook.record(ctx.study_id, kind, text, tuple(refs or ()), doc_details)
+        if ctx.research_system.modules is not None and ctx.research_system.modules.has_capability("notes.store"):
+            from ...application.projections import project_note
+            project_note(ctx, record)
+        return json.dumps({"record_id": record.id, "name": clean_name, "details": record.details}, ensure_ascii=False)
 
     def query_records(kind="", record_ids=None, offset=0, limit=20):
         snapshot = ctx.research_system.queries.snapshot(ctx.study_id)
@@ -31,19 +36,25 @@ def archive_tools(ctx):
 
     def read_document(record_id, offset=0, max_chars=16000):
         snapshot = ctx.research_system.queries.snapshot(ctx.study_id)
-        record = next(r for r in snapshot["records"] if r["id"] == record_id)
+        ref = str(record_id or "").strip()
+        record = next((r for r in snapshot["records"] if r["id"] == ref), None)
+        if record is None:
+            record = next(
+                r for r in snapshot["records"]
+                if str((r.get("details") or {}).get("name") or "").strip().casefold() == ref.casefold()
+            )
         details = record["details"]
         key = details.get("content_hash") or details.get("text_hash")
         content = ctx.research_system.artifacts.read(key).decode("utf-8") if key else record["text"]
         start, cap = max(0, offset), max(1, min(32000, max_chars))
-        return json.dumps({"record_id": record_id, "content": content[start:start+cap],
+        return json.dumps({"record_id": record["id"], "name": details.get("name", ""), "content": content[start:start+cap],
                            "total_chars": len(content), "next_offset": start+cap if start+cap < len(content) else None,
                            "content_hash": key}, ensure_ascii=False)
 
     def archive_report(content, refs):
         system = ctx.research_system
         snapshot = system.queries.snapshot(ctx.study_id)
-        issues = delivery_issues(snapshot, content)
+        issues = delivery_issues(snapshot, content, allow_literature=allow_literature)
         if issues:
             raise ValueError("\n".join(issues))
         images = []
@@ -70,11 +81,11 @@ def archive_tools(ctx):
     string = {"type": "string"}
     refs = {"type": "array", "items": string}
     return [
-        tool("record_research_document", "Persist summary, literature review, protocol, question or other research note in the harness. Reviews/summaries require evidence refs.",
-             record_document, {"kind": string, "text": string, "refs": refs, "details": {"type": "object"}}, ["kind", "text"]),
+        tool("record_research_document", "Persist summary, literature review, protocol, question or other research note in the harness with an optional short name. Reviews/summaries require evidence refs.",
+             record_document, {"kind": string, "text": string, "name": string, "refs": refs, "details": {"type": "object"}}, ["kind", "text"]),
         tool("query_research_records", "Query complete durable research history by kind/IDs with pagination; survives context compaction.",
              query_records, {"kind": string, "record_ids": refs, "offset": {"type": "integer"}, "limit": {"type": "integer"}}),
-        tool("read_research_document", "Read archived paper or note bytes with hash verification and pagination.",
+        tool("read_research_document", "Read archived paper or note bytes by name or short ID with hash verification and pagination.",
              read_document, {"record_id": string, "offset": {"type": "integer"}, "max_chars": {"type": "integer"}}, ["record_id"]),
         tool("archive_research_report", "Validate evidence links and archive the final report in the harness; materialize final_report.md.",
              archive_report, {"content": string, "refs": refs}, ["content", "refs"]),

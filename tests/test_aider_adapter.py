@@ -54,7 +54,7 @@ def test_external_coder_returns_frozen_unapproved_submission_and_ignores_private
     monkeypatch.setattr(aider.subprocess, "run", lambda *a, **k: None)
     try:
         task = session.invoke("create_coding_task", {"text": "Implement"}).data
-        result = session.invoke("implement_coding_task", {"task_id": task["id"]})
+        result = session.invoke("implement_coding_task", {"task_id": task["id"], "wait": True})
         assert result.status == "completed", result.error
         assert result.data["backend"] == "aider"
         sid = result.data["submissions"][0]

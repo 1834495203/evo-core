@@ -1,6 +1,6 @@
 """Versioned, JSON-serializable wire contracts. No scientific domain dependencies."""
 from dataclasses import dataclass, field, asdict
-from typing import Any, Callable, Mapping
+from typing import Any, Callable
 import json
 from jsonschema import Draft202012Validator
 
@@ -155,6 +155,17 @@ class Module:
 
 def validate_payload(schema: dict, value):
     Draft202012Validator(schema).validate(value)
+
+
+def plain(value):
+    """Convert supported application values to independent finite JSON data."""
+    from dataclasses import is_dataclass
+    from pathlib import Path
+    def convert(item):
+        if is_dataclass(item): return asdict(item)
+        if isinstance(item, Path): return str(item)
+        raise TypeError(f"Not a JSON contract value: {type(item).__name__}")
+    return json.loads(json.dumps(value, default=convert, allow_nan=False))
 
 
 def native_factory(manifest):

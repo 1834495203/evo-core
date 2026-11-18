@@ -74,6 +74,7 @@ class HookContext:
     host: Any = None
     tool_specs: dict = field(default_factory=dict)
     observe_file: Callable | None = None
+    tool_request_key: str | None = None
 
 
 @dataclass

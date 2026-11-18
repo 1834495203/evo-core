@@ -23,8 +23,17 @@ def install_document_capture(ctx, registry):
             name = relative.as_posix()
             record_id = "file_" + sha256(name.encode()).hexdigest()[:24]
             digest = sha256(text.encode()).hexdigest()
-            previous = registry.invoke("notes.store", "get", {"record_id": record_id})
-            if previous.status == "completed" and previous.data.get("details", {}).get("source_hash") == digest:
+            prev_hash = None
+            if not registry.is_native_capability("notes.store"):
+                try:
+                    prev_hash = (registry.service("notes.store").get(record_id).get("details") or {}).get("source_hash")
+                except Exception:
+                    prev_hash = None
+            else:
+                previous = registry.invoke("notes.store", "get", {"record_id": record_id})
+                if previous.status == "completed":
+                    prev_hash = previous.data.get("details", {}).get("source_hash")
+            if prev_hash == digest:
                 return record_id
             artifact = ctx.host.artifacts.put(text.encode()) if getattr(ctx, "host", None) else None
             result = registry.invoke("notes.store", "put", {"kind": "document", "text": text or "(Document is now empty.)",
@@ -32,11 +41,11 @@ def install_document_capture(ctx, registry):
                 "origin": "workspace_document", "draft": True,
                 "artifact": asdict(artifact) if artifact else None}})
             if result.error: raise RuntimeError(result.error.message)
-            if getattr(ctx, "research_system", None) is not None and ctx.study_id and not registry.has_legacy("notebook"):
-                provider = registry._capabilities["notes.store"][0]
-                ctx.research_system.notebook.record(ctx.study_id, "document", text or "(Document is now empty.)",
+            if getattr(ctx, "research_system", None) is not None and ctx.study_id and registry.is_native_capability("notes.store"):
+                from ..application.projections import project_record
+                project_record(ctx, "document", text or "(Document is now empty.)",
                     details={"source_path": name, "source_hash": digest, "draft": True,
-                             "module_record_id": result.data["id"], "module_record_owner": registry._manifests[provider].id})
+                             "module_record_id": result.data["id"], "module_record_owner": registry.provider("notes.store")})
             if getattr(ctx, "emit_event", None):
                 ctx.emit_event("document_archived", path=name, record_id=result.data["id"], source_hash=digest)
             return result.data["id"]

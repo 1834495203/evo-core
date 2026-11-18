@@ -18,7 +18,8 @@ modules:
       # model: openai/model-name
       # max_output_tokens: 24000
       timeout_seconds: null
-      max_iterations: null
+      max_iterations: 80
+      condenser_max_size: 180
 ```
 
 Install the isolated Python 3.12+ dependency environment on Windows:
@@ -60,12 +61,16 @@ an explicit conflict. Existing review, source-version authorization and Harness
 experiment tools remain responsible for formal execution. Research phases are
 not prescribed by this adapter.
 
-Only the official file editor, official task tracker and built-in FinishTool are
-exposed. The file-editor executor is wrapped to enforce workspace bounds and
-create parent directories. The coding worker has no terminal, experiment or
-approval tool. This is a tool boundary, not an OS sandbox for a hostile SDK.
+The official terminal, file editor, glob, grep, task tracker and built-in FinishTool
+are exposed. The file-editor executor enforces workspace bounds and creates parent
+directories. The terminal executor also publishes screen-output deltas while commands
+run. The coding worker has no formal experiment or approval tool. This is a tool
+boundary, not an OS sandbox for a hostile SDK.
 
 ## Tracking
+
+Researcher-facing event history, full event reads, file-growth observation, automatic
+notices and progress-triggered waits are described in [Coder observability](CODER_OBSERVABILITY.md).
 
 Native SDK callbacks save action/observation/error events and request/response
 logs. The adapter forwards events with tool names and previews into Harness;

@@ -126,12 +126,15 @@ def _select_focused_excerpt(full_text: str, focus_query: str, cap: int) -> tuple
             snippet += f"\n\n... [truncated at {cap} chars; total {len(cleaned)} chars]"
         return snippet, "beginning"
 
-    terms = [t for t in re.split(r"\W+", focus_query.lower()) if len(t) >= 2]
+    common = {"a", "an", "and", "are", "by", "do", "does", "for", "how", "in", "is", "of", "on",
+              "or", "the", "to", "use", "what", "when", "where", "which", "with"}
+    terms = list(dict.fromkeys(t for t in re.split(r"\W+", focus_query.lower()) if len(t) >= 2 and t not in common))
     chunks = [c.strip() for c in re.split(r"\n{2,}", cleaned) if c.strip()]
     scored: list[tuple[int, int, str]] = []
     for idx, chunk in enumerate(chunks):
         low = chunk.lower()
-        score = sum(low.count(t) for t in terms) if terms else 0
+        counts = [low.count(t) for t in terms]
+        score = sum(4 + min(count, 3) for count in counts if count)
         if score > 0:
             scored.append((score, idx, chunk))
     scored.sort(key=lambda x: (-x[0], x[1]))
@@ -144,16 +147,23 @@ def _select_focused_excerpt(full_text: str, focus_query: str, cap: int) -> tuple
         return snippet, "beginning (no query hit)"
 
     parts = [f"## Opening Context\n{lead}", "## Focused Excerpts"]
-    used_len = len(parts[0]) + 40
+    used_len = len("\n\n".join(parts))
     hit_locs: list[str] = []
     for _, idx, chunk in scored[:12]:
         page_match = re.search(r"\[Page \d+\]", chunk)
         loc = page_match.group(0) if page_match else f"chunk#{idx + 1}"
-        block = f"### Match ({loc})\n{chunk[:2000]}"
-        if used_len + len(block) > cap:
+        header = f"### Match ({loc})\n"
+        remaining = min(1600, cap - used_len - len(header) - 2)
+        if remaining <= 0:
             break
+        low = chunk.lower()
+        # Center long passages on a match so the returned excerpt contains it.
+        target = max((t for t in terms if t in low), key=len, default="")
+        hit = low.find(target) if target else 0
+        start = max(0, hit - remaining // 4)
+        block = header + chunk[start:start + remaining]
         parts.append(block)
-        used_len += len(block)
+        used_len += len(block) + 2
         hit_locs.append(loc)
     return "\n\n".join(parts), ", ".join(hit_locs[:5]) or "matched chunks"
 

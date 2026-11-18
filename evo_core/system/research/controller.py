@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from ..domain import ResearchRecord, Study, identity
+from ..domain import ResearchRecord, Study
 from ..storage.sqlite import SqliteResearchStore
 from .notebook import ResearchNotebook
 
@@ -13,10 +13,10 @@ class ResearchController:
     def __init__(self, store: SqliteResearchStore, notebook: ResearchNotebook):
         self.store, self.notebook = store, notebook
 
-    def create(self, task: str, *, max_experiments: int | None = 12) -> Study:
+    def create(self, task: str, *, max_experiments: int | None = 12, study_id: str | None = None) -> Study:
         if not task.strip() or (max_experiments is not None and max_experiments < 1):
             raise ValueError("A study needs a task and a positive experiment budget")
-        study = Study(identity("study"), task, task, max_experiments=max_experiments)
+        study = Study(study_id or self.store.next_id("study"), task, task, max_experiments=max_experiments)
         self.store.create(study)
         return study
 

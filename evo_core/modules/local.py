@@ -1,11 +1,13 @@
 """Simple functional modules. Replace each factory independently without changing the kernel."""
 from contextlib import contextmanager
 from dataclasses import asdict
+import base64
 import json
 import os
 from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
+import unicodedata
 from uuid import uuid4
 
 from ..llm import approximate_tokens, repair_messages
@@ -51,6 +53,14 @@ class SQLiteDocuments:
         with self.connect() as db:
             db.execute("CREATE TABLE IF NOT EXISTS docs(id TEXT PRIMARY KEY,kind TEXT,body TEXT)")
             db.execute("CREATE TABLE IF NOT EXISTS history(id TEXT,body TEXT)")
+            db.execute("CREATE TABLE IF NOT EXISTS counters(prefix TEXT PRIMARY KEY, val INTEGER NOT NULL)")
+
+    def next_id(self, prefix: str) -> str:
+        with self.connect() as db:
+            db.execute("INSERT OR IGNORE INTO counters VALUES(?, 0)", (prefix,))
+            db.execute("UPDATE counters SET val = val + 1 WHERE prefix = ?", (prefix,))
+            num = db.execute("SELECT val FROM counters WHERE prefix = ?", (prefix,)).fetchone()[0]
+        return f"{prefix}-{num}"
 
     @contextmanager
     def connect(self):
@@ -85,11 +95,30 @@ class SQLiteDocuments:
         ]
         _atomic_write_text(self.mirror_dir / f"{record['id']}.md", "\n".join(header))
 
-    def put(self, kind, text, *, record_id="", **details):
+    def put(self, kind, text, *, record_id="", name="", **details):
         if not kind.strip() or not text.strip():
             raise ValueError("Document kind and text are required")
-        identifier = record_id or f"doc_{uuid4().hex}"
+        prefix_map = {
+            "coding_task": "task",
+            "code_submission": "sub",
+            "paper": "paper",
+            "search": "search",
+            "note": "note",
+        }
+        prefix = prefix_map.get(kind.strip(), "doc")
         enriched = dict(details)
+        clean_name = unicodedata.normalize("NFC", str(name or enriched.get("name") or "")).strip()
+        if clean_name:
+            if any(unicodedata.category(c) == "Cc" for c in clean_name) or len(clean_name) > 160:
+                raise ValueError("Name must be at most 160 characters without control characters")
+            enriched["name"] = clean_name
+            name_cf = clean_name.casefold()
+            existing_rows = self.search("", kind)
+            for row in existing_rows:
+                row_name = str((row.get("details") or {}).get("name") or "").strip().casefold()
+                if row_name and row_name == name_cf and row["id"] != record_id:
+                    raise ValueError(f"{kind} name already exists: {clean_name!r}; choose a different name")
+        identifier = record_id or self.next_id(prefix)
         if self.mirror_dir is not None or self.prompt_index:
             summary = str(enriched.get("summary") or "").strip()
             if not summary:
@@ -107,12 +136,34 @@ class SQLiteDocuments:
         self._write_markdown_mirror(record)
         return record
 
+    def resolve(self, reference, kind=""):
+        ref = unicodedata.normalize("NFC", str(reference or "")).strip()
+        if not ref:
+            raise ValueError("A non-empty name or ID is required")
+        with self.connect() as db:
+            row = db.execute("SELECT body FROM docs WHERE id=? AND (?='' OR kind=?)", (ref, kind, kind)).fetchone()
+            if row is not None:
+                return json.loads(row[0])
+            rows = db.execute("SELECT body FROM docs WHERE (?='' OR kind=?) ORDER BY rowid DESC", (kind, kind)).fetchall()
+        parsed = [json.loads(r[0]) for r in rows]
+        ref_cf = ref.casefold()
+        by_name = [doc for doc in parsed if str((doc.get("details") or {}).get("name") or "").strip().casefold() == ref_cf]
+        if len(by_name) == 1:
+            return by_name[0]
+        if len(by_name) > 1:
+            raise ValueError(f"Ambiguous {kind or 'document'} name: {ref!r}")
+        if kind == "paper":
+            by_title = [doc for doc in parsed if str(doc.get("text") or "").strip().casefold() == ref_cf]
+            if len(by_title) == 1:
+                return by_title[0]
+        raise ValueError("Unknown document")
+
     def get(self, record_id):
         with self.connect() as db:
             row = db.execute("SELECT body FROM docs WHERE id=?", (record_id,)).fetchone()
-        if not row:
-            raise ValueError("Unknown document")
-        return json.loads(row[0])
+        if row:
+            return json.loads(row[0])
+        return self.resolve(record_id)
 
     def search(self, query="", kind=""):
         with self.connect() as db:
@@ -194,7 +245,7 @@ class LocalLiterature:
         _atomic_write_text(self.root / "cards" / f"{record['id']}.md", "\n".join(lines))
 
     def search(self, query, limit=5):
-        search_id = "search_" + uuid4().hex
+        search_id = self.searches.next_id("search")
         try:
             candidates = [{**row, "search_id": search_id, "candidate_id": f"{search_id}:{index}"}
                           for index, row in enumerate(self.provider.search(query, limit))]
@@ -258,6 +309,10 @@ class LocalLiterature:
         self._write_card(rec)
         return rec
 
+    def get(self, paper_id):
+        """Public card access; callers never depend on the documents backend."""
+        return self.documents.get(paper_id)
+
     def read(self, paper_id, offset=0, limit=16000, focus_query=""):
         paper = self.documents.get(paper_id)
         details = paper["details"]
@@ -285,10 +340,9 @@ class LocalCoding:
         if not self.require_review:
             return None
         return (
-            "# Coding handoff\nUse create_coding_task and implement_coding_task for implementation. "
-            "Researcher raw shell execution and code submission are not granted in strict mode. "
-            "Inspect the frozen submission, use test_code_submission for unit tests, and review it. "
-            "Formal execution and analysis scripts run through submit_experiment with the approved submission."
+            "# Coding workflow\n"
+            "Use `create_coding_task` + `implement_coding_task` for code work inside Coder's isolated workspace (`coder/`). "
+            "Coder self-reviews/checks code; inspect/test submissions and pass the approved submission to `submit_experiment`."
         )
 
     def __init__(self, root, require_review=False, runner=None):
@@ -298,35 +352,44 @@ class LocalCoding:
         self.require_review = require_review
         self.runner = runner
 
-    def task(self, text):
-        return self.docs.put("coding_task", text)
+    def task(self, text, *, name: str = "", seed_dir: str = "", base_experiment: str = ""):
+        extra = {}
+        if seed_dir:
+            extra["seed_dir"] = str(seed_dir)
+        if base_experiment:
+            extra["base_experiment"] = str(base_experiment)
+        return self.docs.put("coding_task", text, name=name, **extra)
+
+    def task_record(self, task_id):
+        return self.docs.resolve(task_id, "coding_task")
 
     def implement(self, task_id: str, instruction: str = "", *, ctx=None) -> dict:
-        task_record = self.docs.get(task_id)
+        task_record = self.task_record(task_id)
+        canonical_id = task_record["id"]
         if task_record["kind"] != "coding_task":
             raise ValueError("Expected coding task")
         if self.runner is not None:
-            return self.runner(task_id, task_record, instruction, ctx)
+            return self.runner(canonical_id, task_record, instruction, ctx)
         if ctx is None:
             raise ValueError("Coding implementation requires an active HookContext or custom runner")
         from ..plugins.subagents import SubagentsPlugin
-        prompt_parts = [f"Coding task_id: {task_id}", f"Specification:\n{task_record['text']}"]
+        prompt_parts = [f"Coding task_id: {canonical_id}", f"Task name: {task_record.get('details', {}).get('name') or canonical_id}", f"Specification:\n{task_record['text']}"]
         if instruction and instruction.strip():
             prompt_parts.append(f"Additional instructions:\n{instruction.strip()}")
         prompt_parts.append(
-            "After writing/editing files, call `submit_code(task_id=..., files=[...], run={...})` "
-            "and report the submission_id and proposed verification test command."
+            "After writing/editing files, self-review and verify your code, then call "
+            "`submit_code(task_id=..., files=[...], run={...}, name=...)` and report the submission name/ID."
         )
         output = SubagentsPlugin().run_role("coder", "\n\n".join(prompt_parts), ctx)
         submissions = [
             s["id"] for s in self.docs.search("", "code_submission")
-            if (s.get("details") or {}).get("task_id") == task_id
+            if (s.get("details") or {}).get("task_id") == canonical_id
         ]
-        return {"task_id": task_id, "output": output, "submissions": submissions}
+        return {"task_id": canonical_id, "output": output, "submissions": submissions}
 
-    def submit(self, task_id, source_dir, files, run, *, actor: str = "coder", test_paths=None):
-        if self.docs.get(task_id)["kind"] != "coding_task":
-            raise ValueError("Expected coding task")
+    def submit(self, task_id, source_dir, files, run, *, actor: str = "coder", test_paths=None, name: str = "", origin: str = ""):
+        task_rec = self.task_record(task_id)
+        canonical_task_id = task_rec["id"]
         clean_files: list[str] = []
         for f in files:
             cf = _clean_rel(f)
@@ -341,29 +404,35 @@ class LocalCoding:
                     clean_files.append(cf)
         if normalized_run.get("metrics_path"):
             normalized_run["metrics_path"] = _clean_rel(normalized_run["metrics_path"])
-        return self.docs.put(
-            "code_submission",
-            "Code submitted for researcher review",
-            task_id=task_id,
-            submitted_by=actor,
-            files=clean_files,
-            manifest=self.artifacts.freeze(Path(source_dir), tuple(clean_files)),
-            run=normalized_run,
-            approved=False,
-            unit_test_paths=test_paths,
-        )
+        if normalized_run.get("input_jobs") is not None:
+            normalized_run["input_jobs"] = [str(x).strip() for x in normalized_run["input_jobs"] if str(x).strip()]
+        extra = {
+            "task_id": canonical_task_id,
+            "submitted_by": actor,
+            "files": clean_files,
+            "manifest": self.artifacts.freeze(Path(source_dir), tuple(clean_files)),
+            "run": normalized_run,
+            "approved": False,
+            "unit_test_paths": test_paths,
+            "source_dir": str(source_dir),
+        }
+        if origin:
+            extra["origin"] = origin
+        return self.docs.put("code_submission", "Code submitted for review", name=name, **extra)
 
     def review(self, submission_id, approved, notes, *, actor: str = "researcher"):
-        if actor in {"coder", "subagent:coder", "subagent:code"}:
-            raise ValueError("Coder cannot approve or review code submissions")
-        old = self.docs.get(submission_id)
+        old = self.docs.resolve(submission_id, "code_submission")
         if old["kind"] != "code_submission":
             raise ValueError("Expected code submission")
-        return self.docs.put(old["kind"], old["text"], record_id=submission_id,
-                             **{**old["details"], "approved": bool(approved), "review_notes": notes, "reviewed_by": actor})
+        return self.docs.put(
+            old["kind"],
+            old["text"],
+            record_id=old["id"],
+            **{**old["details"], "approved": bool(approved), "review_notes": notes, "reviewed_by": actor},
+        )
 
     def inspect(self, submission_id, file_path=""):
-        record = self.docs.get(submission_id)
+        record = self.docs.resolve(submission_id, "code_submission")
         if record["kind"] != "code_submission":
             raise ValueError("Expected code submission")
         if not file_path:
@@ -372,15 +441,21 @@ class LocalCoding:
         key = record["details"]["manifest"].get(clean)
         if not key:
             raise ValueError("File is not part of this submission")
-        return {"submission_id":submission_id, "file_path":clean,
-                "content":self.artifacts.read(key).decode("utf-8"), "hash":key}
+        raw = self.artifacts.read(key)
+        try:
+            return {"submission_id": record["id"], "file_path": clean,
+                    "content": raw.decode("utf-8"), "size": len(raw), "hash": key}
+        except UnicodeDecodeError:
+            return {"submission_id": record["id"], "file_path": clean,
+                    "encoding": "base64", "content": base64.b64encode(raw).decode("ascii"),
+                    "size": len(raw), "hash": key}
 
-    def authorize(self, submission_id, spec):
+    def authorize(self, submission_id, spec, *, resolve_experiment=None):
         if not submission_id:
-            raise ValueError("Researcher approval required: pass code_submission_id from an approved submission")
-        record = self.docs.get(submission_id)["details"]
+            raise ValueError("Approved code submission required: pass code_submission_id from a reviewed submission")
+        record = self.docs.resolve(submission_id, "code_submission")["details"]
         if not record.get("approved"):
-            raise ValueError("Researcher approval required for this code version")
+            raise ValueError("Code review approval required for this code version")
         actual = self.artifacts.freeze(Path(spec.source_dir), tuple(spec.files))
         if actual != record["manifest"]:
             raise ValueError("Code changed after submission; submit and review the new version")
@@ -388,7 +463,15 @@ class LocalCoding:
         run.pop("source_dir")
         run.pop("files")
         actual_run = json.loads(json.dumps(run))
-        expected_run = {"check_runner": "auto", **record["run"]}
+        expected_run = {"check_runner": "auto", "input_jobs": [], "name": "", "code_submission_id": "", **record["run"]}
+        if not expected_run.get("input_jobs") and actual_run.get("input_jobs"):
+            expected_run["input_jobs"] = list(actual_run["input_jobs"])
+        if resolve_experiment is not None:
+            for contract in (expected_run, actual_run):
+                contract["input_jobs"] = list(dict.fromkeys(resolve_experiment(ref) for ref in contract["input_jobs"]))
+        for meta_key in ("purpose", "timeout_seconds", "parent_id", "name", "code_submission_id"):
+            if meta_key in actual_run:
+                expected_run[meta_key] = actual_run[meta_key]
         if actual_run != expected_run:
             diffs = {
                 k: {"approved": expected_run.get(k), "requested": actual_run.get(k)}
@@ -403,6 +486,7 @@ class LocalCoding:
         import sys
         from ..system.experiments.validation import run_pytest
         submission = self.inspect(submission_id)
+        canonical_sub_id = submission["id"]
         record = submission["details"]
         selected = test_paths if test_paths is not None else record.get("unit_test_paths")
         if selected is None:
@@ -418,13 +502,13 @@ class LocalCoding:
         self.artifacts.materialize(record["manifest"], target)
         receipt = run_pytest(python_executable or sys.executable, target, targets=selected, timeout=timeout)
         output = receipt.pop("stdout") + receipt.pop("stderr")
-        receipt.update(submission_id=submission_id, manifest=record["manifest"],
+        receipt.update(submission_id=canonical_sub_id, manifest=record["manifest"],
                        source_manifest=record["manifest"], scope="submission", output=output[-24000:],
                        test_paths=list(selected),
                        log_hash=self.artifacts.put(output.encode()))
         report = target / "outputs/pytest.xml"
         if report.is_file(): receipt["report_hash"] = self.artifacts.put(report.read_bytes())
-        self.docs.put(submission["kind"], submission["text"], record_id=submission_id,
+        self.docs.put(submission["kind"], submission["text"], record_id=canonical_sub_id,
                       **{**record, "validation": receipt})
         return receipt
 
@@ -541,7 +625,7 @@ class LocalContexts:
                                 "Summarize the older messages concisely in structured bullet points preserving:\n"
                                 "1) Chosen research question, datasets, and hypotheses\n"
                                 "2) Files created/modified and exact Python scripts/tests run\n"
-                                "3) Exact verified quantitative metrics vs invalidated/buggy runs\n"
+                                "3) Exact quantitative metrics, check results, and documented experiment notes/bugs\n"
                                 "4) Remaining unresolved issues and next planned steps\n"
                                 "Do NOT invent any numbers or file paths."
                             ),
@@ -637,6 +721,9 @@ class LocalExperiments:
     def get(self, job_id):
         return self.backend.get(job_id)
 
+    def resolve(self, reference, *, study_id=None):
+        return self.services.store.resolve_job(reference, study_id=study_id)
+
     def environment_info(self, *, python_executable=None):
         import subprocess, sys
         probe = (
@@ -658,6 +745,7 @@ class LocalExperiments:
         return list(self.services.store.snapshot(study_id)["jobs"])
 
     def verify(self, job_id: str, check_entrypoint: str, *, source_dir=None, files=(), args=(), timeout_seconds: int | None = 60, python_executable: str | None = None, runner: str | None = None):
+        job_id = self.resolve(job_id).id
         worker = self.worker("checker", python_executable=python_executable)
         return worker.verify_job(
             job_id,
@@ -669,11 +757,9 @@ class LocalExperiments:
             runner=runner,
         )
 
-    def invalidate(self, job_id: str, reason: str, *, actor: str = "agent"):
-        return self.services.store.invalidate_job(job_id, reason, actor=actor)
-
-    def annotate(self, job_id: str, note: str, *, kind: str = "observation", registry=None) -> dict:
-        job = self.get(job_id)
+    def annotate(self, job_id: str, note: str, *, kind: str = "observation", registry=None, study_id=None) -> dict:
+        job = self.resolve(job_id, study_id=study_id)
+        job_id = job.id
         study_id = getattr(job, "study_id", "") or ""
         record: dict | None = None
         if registry is not None and registry.has("notebook"):

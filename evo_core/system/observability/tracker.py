@@ -5,13 +5,14 @@ from __future__ import annotations
 from dataclasses import asdict, is_dataclass
 import json
 from pathlib import Path
+import threading
 from typing import Any
 
-from ..domain import now
+from ..domain import checks_passed, now
 
 
 class ExperimentTracker:
-    """Appends structured experiment metrics/validity and LLM/tool spans to durable JSONL (+ optional MLflow)."""
+    """Appends structured experiment metrics/checks and LLM/tool spans to durable JSONL (+ optional MLflow)."""
 
     def __init__(
         self,
@@ -26,6 +27,7 @@ class ExperimentTracker:
         self.spans_file = self.tracking_dir / "spans.jsonl"
         self.mlflow_tracking_uri = mlflow_tracking_uri
         self.experiment_name = experiment_name
+        self._lock = threading.Lock()
 
     def log_job(self, job: Any) -> None:
         data = asdict(job) if is_dataclass(job) else dict(job)
@@ -34,18 +36,18 @@ class ExperimentTracker:
         entry = {
             "logged_at": now(),
             "job_id": data.get("id"),
+            "name": (data.get("spec") or {}).get("name", ""),
             "study_id": data.get("study_id"),
             "plan_version": data.get("plan_version"),
             "status": data.get("status"),
-            "validity": data.get("validity", "unverified"),
-            "invalidated_reason": data.get("invalidated_reason", ""),
+            "checks_passed": checks_passed(data),
             "spec": data.get("spec", {}),
             "manifest": data.get("manifest", {}),
             "metrics": metrics,
             "error": result.get("error", ""),
             "checks": data.get("checks", []),
         }
-        with self.experiments_file.open("a", encoding="utf-8") as fh:
+        with self._lock, self.experiments_file.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
         if self.mlflow_tracking_uri:
@@ -59,7 +61,7 @@ class ExperimentTracker:
         try:
             mlflow.set_tracking_uri(self.mlflow_tracking_uri)
             mlflow.set_experiment(self.experiment_name)
-            with mlflow.start_run(run_name=str(entry.get("job_id") or "exp")):
+            with mlflow.start_run(run_name=str(entry.get("name") or entry.get("job_id") or "exp")):
                 spec = entry.get("spec") or {}
                 mlflow.log_params(
                     {
@@ -75,7 +77,7 @@ class ExperimentTracker:
                         "job_id": str(entry.get("job_id", "")),
                         "study_id": str(entry.get("study_id", "")),
                         "status": str(entry.get("status", "")),
-                        "validity": str(entry.get("validity", "unverified")),
+                        "checks_passed": str(entry.get("checks_passed")),
                         "purpose": str(spec.get("purpose", ""))[:200],
                     }
                 )
@@ -91,7 +93,7 @@ class ExperimentTracker:
 
     def log_span(self, kind: str, payload: dict[str, Any]) -> None:
         entry = {"time": now(), "kind": kind, **payload}
-        with self.spans_file.open("a", encoding="utf-8") as fh:
+        with self._lock, self.spans_file.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
 
     def query(self, after: int = 0, limit: int = 100, actor: str = "", run_id: str = "") -> dict:

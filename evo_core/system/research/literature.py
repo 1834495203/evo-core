@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..domain import checks_passed
 from ..ports import LiteratureProvider
 from .notebook import ResearchNotebook
 
@@ -36,10 +37,10 @@ class LiteratureReviewPolicy:
         ][-self.max_consecutive_failures:]
         if (
             len(recent_finished) >= self.max_consecutive_failures
-            and all(j["status"] == "failed" or j.get("validity") == "invalid" for j in recent_finished)
+            and all(j["status"] == "failed" or checks_passed(j) is False for j in recent_finished)
         ):
             reasons.append(
-                "Recent experiments failed or were invalidated consecutively; review literature to avoid a dead-end or known pitfall."
+                "Recent experiments failed or failed verification checks consecutively; review literature to avoid a dead-end or known pitfall."
             )
 
         if study["phase"] == "method":

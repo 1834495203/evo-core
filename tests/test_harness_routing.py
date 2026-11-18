@@ -89,7 +89,7 @@ def test_existing_module_and_result_path_register_real_evidence(runtime):
     tools["record_research_note"].handler(kind="decision", text="Validate and report", refs=[job["job_id"]],
                                        choice="report", next_action="Check results")
     checked = json.loads(tools["verify_experiment"].handler(job["job_id"], "src/check.py"))
-    assert checked["validity"] == "verified"
+    assert checked["checks_passed"] is True
     report = f"Measured mean 1.5, based on {job['job_id']}."
     assert delivery_issues(ctx.research_system.queries.snapshot(ctx.study_id), report) == []
 
@@ -178,7 +178,7 @@ def test_experiments_and_delivery_need_no_stages_sources_summaries_or_decisions(
     submit(tools, "autonomous-second")
     assert ctx.research_system.store.get(ctx.study_id).phase == "free-form investigation"
     checked = tools["verify_experiment"].handler(first["job_id"], "src/check.py")
-    assert json.loads(checked)["validity"] == "verified"
+    assert json.loads(checked)["checks_passed"] is True
     snapshot = ctx.research_system.queries.snapshot(ctx.study_id)
     assert not any(n["kind"] in {"source", "summary", "decision", "observation"} for n in snapshot["records"])
     report = f"Measured mean=1.5, supported by {first['job_id']}. Other work need not be included."
@@ -188,3 +188,142 @@ def test_experiments_and_delivery_need_no_stages_sources_summaries_or_decisions(
     state.pending_notices.clear()
     plugin.before_model_call(state, [], ctx)
     assert not any("Checkpoint" in n or "before the next" in n for n in state.pending_notices)
+
+
+def test_submit_experiment_routes_results_paths_into_input_jobs_with_approved_code(tmp_path):
+    from evo_core.harness_server import HarnessSession
+
+    cfg = CoreConfig(
+        workspace=str(tmp_path / "ws"),
+        run_dir=str(tmp_path / "meta"),
+        modules={
+            "coding": {
+                "enabled": True,
+                "factory": "evo_core.modules.local:coding_factory",
+                "options": {"require_review": True},
+            },
+            "experiments": {"enabled": True},
+        },
+    )
+    session = HarnessSession(cfg, "Approved code reads upstream results")
+    try:
+        ws = Path(cfg.workspace)
+        (ws / "src").mkdir(parents=True, exist_ok=True)
+        (ws / "tests").mkdir(parents=True, exist_ok=True)
+        (ws / "tests" / "test_unit.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+        (ws / "src" / "gen.py").write_text(
+            "import json\nfrom pathlib import Path\n"
+            "Path('outputs').mkdir(exist_ok=True)\n"
+            "Path('outputs/series.json').write_text(json.dumps({'vals': [2, 4]}), encoding='utf-8')\n"
+            "Path('outputs/metrics.json').write_text(json.dumps({'count': 2}), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        (ws / "src" / "check_gen.py").write_text(
+            "import json\nfrom pathlib import Path\n"
+            "Path('outputs').mkdir(exist_ok=True)\n"
+            "Path('outputs/checks.json').write_text(json.dumps({'checks': [{'name': 'ok', 'passed': True}]}))\n",
+            encoding="utf-8",
+        )
+        t_gen = session.invoke("create_coding_task", {"text": "Write generator"}).data
+        sub_gen = session.kernel.execute_tool_with_hooks(
+            session.state,
+            session.ctx,
+            session.tools,
+            "submit_code",
+            {
+                "task_id": t_gen["id"],
+                "files": ["src/gen.py", "src/check_gen.py", "tests/test_unit.py"],
+                "run": {
+                    "purpose": "Generate series",
+                    "entrypoint": "src/gen.py",
+                    "protocol": "p1",
+                    "data_version": "d1",
+                    "check_entrypoint": "src/check_gen.py",
+                    "check_runner": "checks_json",
+                },
+            },
+            actor="subagent:coder",
+            return_result=True,
+        ).data
+        assert session.invoke("test_code_submission", {"submission_id": sub_gen["id"]}).data["passed"]
+        session.invoke("review_code_submission", {"submission_id": sub_gen["id"], "approved": True, "notes": "ok"})
+        up = session.invoke(
+            "submit_experiment",
+            {
+                "purpose": "Generate series",
+                "entrypoint": "src/gen.py",
+                "protocol": "p1",
+                "data_version": "d1",
+                "code_submission_id": sub_gen["id"],
+                "wait": True,
+            },
+        ).data
+        assert up["status"] == "succeeded", up
+        assert up["checks_passed"] is True
+
+        (ws / "src" / "analyze.py").write_text(
+            "import json\nfrom pathlib import Path\n"
+            f"data = json.loads(Path('results/{up['job_id']}/series.json').read_text(encoding='utf-8'))\n"
+            "Path('outputs').mkdir(exist_ok=True)\n"
+            "Path('outputs/metrics.json').write_text(json.dumps({'total': sum(data['vals'])}), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        t_ana = session.invoke("create_coding_task", {"text": "Write analyzer"}).data
+        sub_ana = session.kernel.execute_tool_with_hooks(
+            session.state,
+            session.ctx,
+            session.tools,
+            "submit_code",
+            {
+                "task_id": t_ana["id"],
+                "files": ["src/analyze.py", "tests/test_unit.py"],
+                "run": {
+                    "purpose": "Analyze upstream",
+                    "entrypoint": "src/analyze.py",
+                    "protocol": "p2",
+                    "data_version": "d1",
+                },
+            },
+            actor="subagent:coder",
+            return_result=True,
+        ).data
+        assert session.invoke("test_code_submission", {"submission_id": sub_ana["id"]}).data["passed"]
+        session.invoke("review_code_submission", {"submission_id": sub_ana["id"], "approved": True, "notes": "ok"})
+        down = session.invoke(
+            "submit_experiment",
+            {
+                "purpose": "Analyze upstream",
+                "entrypoint": "src/analyze.py",
+                "protocol": "p2",
+                "data_version": "d1",
+                "files": ["src/analyze.py", "tests/test_unit.py", f"results/{up['job_id']}/series.json"],
+                "code_submission_id": sub_ana["id"],
+                "wait": True,
+            },
+        ).data
+        assert down["status"] == "succeeded", down
+        assert down["metrics"] == {"total": 6}
+
+        # Omitting source files and passing only results/<job_id>/... falls back to approved submission files.
+        down2_res = session.invoke(
+            "submit_experiment",
+            {
+                "purpose": "Analyze upstream",
+                "entrypoint": "src/analyze.py",
+                "protocol": "p2",
+                "data_version": "d1",
+                "files": [f"results/{up['job_id']}/series.json"],
+                "code_submission_id": sub_ana["id"],
+                "wait": True,
+            },
+        )
+        assert down2_res.status == "completed", down2_res.error
+        down2 = down2_res.data
+        assert down2["status"] == "succeeded", down2
+        assert down2["metrics"] == {"total": 6}
+
+        status = session.invoke("get_research_status", {}).data
+        assert status["stage_summary"]["inferred_stage"] == "analyzing"
+        assert status["stage_summary"]["experiments_by_status"]["succeeded"] == 3
+    finally:
+        session.close()

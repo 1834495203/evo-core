@@ -110,7 +110,7 @@ if __name__=='__main__': unittest.main()
     focus("validation")
     ids = [rid, baseline["job_id"], candidate["job_id"], ablation["job_id"]]
     for job_id in ids:
-        assert call(s, "verify_experiment", job_id=job_id, check_entrypoint="check.py")["validity"] == "verified"
+        assert call(s, "verify_experiment", job_id=job_id, check_entrypoint="check.py")["checks_passed"] is True
     note(s, "limitation", "Deterministic toy fixture; no novelty, population inference or real literature claim.", ids)
     summary = note(s, "summary", "Hypothesis refuted: baseline MSE=0, candidate/ablation MSE=1; no improvement.", ids)
     call(s, "record_research_note", kind="decision", text="Stop this direction and report the negative result.",

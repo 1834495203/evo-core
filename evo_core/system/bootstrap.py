@@ -18,6 +18,7 @@ from .research.notebook import ResearchNotebook
 from .runtime.context import ResearchContextBuilder
 from .runtime.coordinator import AgentCoordinator
 from .storage.artifacts import ArtifactStore
+from .storage.datasets import DatasetStore
 from .storage.sqlite import SqliteResearchStore
 
 
@@ -26,6 +27,7 @@ class ResearchSystem:
     root: Path
     store: SqliteResearchStore
     artifacts: ArtifactStore
+    datasets: DatasetStore
     notebook: ResearchNotebook
     controller: ResearchController
     harness: LocalExperimentHarness
@@ -38,8 +40,10 @@ class ResearchSystem:
     modules: object = None
 
     def worker(self, worker_id: str, *, python_executable: str | None = None) -> LocalPythonWorker:
-        if self.modules is not None and self.modules.has("experiments"):
-            return self.modules.get("experiments").worker(worker_id, python_executable=python_executable)
+        if self.modules is not None and self.modules.has_capability("experiment.execution"):
+            if self.modules.is_native_capability("experiment.execution"):
+                raise ValueError("This provider owns execution; use submit(), not local worker objects")
+            return self.modules.service("experiment.execution").worker(worker_id, python_executable=python_executable)
         return LocalPythonWorker(
             self.store,
             self.artifacts,
@@ -55,8 +59,8 @@ class ResearchSystem:
         executor: str = "local",
         python_executable: str | None = None,
     ) -> ParallelWorkerPool:
-        if self.modules is not None and self.modules.has("experiments"):
-            return self.modules.get("experiments").worker_pool(max_workers, executor=executor,
+        if self.modules is not None and self.modules.has_capability("experiment.execution"):
+            return self.harness.worker_pool(max_workers, executor=executor,
                                                               python_executable=python_executable)
         if executor == "docker":
             from .experiments.docker_worker import DockerExperimentWorker
@@ -95,6 +99,7 @@ def build_system(
     root = Path(root).resolve()
     store = SqliteResearchStore(root / "research.sqlite3")
     artifacts = ArtifactStore(root / "artifacts")
+    datasets = DatasetStore(root / "datasets")
     notebook = ResearchNotebook(store, artifacts)
     controller = ResearchController(store, notebook)
     harness = LocalExperimentHarness(store, artifacts)
@@ -110,6 +115,7 @@ def build_system(
         root,
         store,
         artifacts,
+        datasets,
         notebook,
         controller,
         harness,
@@ -123,9 +129,14 @@ def build_system(
     from ..modules.registry import build_modules
     modules = build_modules(module_root or root / "modules", system, module_specs, host=host)
     object.__setattr__(system, "modules", modules)
-    if modules.has("experiments"):
-        object.__setattr__(system, "harness", modules.get("experiments"))
+    if modules.has_capability("experiment.execution"):
+        if modules.is_native_capability("experiment.execution"):
+            from ..application.experiments import ExperimentGateway
+            execution = ExperimentGateway(modules, store, artifacts)
+        else:
+            execution = modules.service("experiment.execution")
+        object.__setattr__(system, "harness", execution)
         system.coordinator.harness = system.harness
     if modules.has_capability("observability.trace"):
-        object.__setattr__(system, "tracker", modules.service("observability.trace"))
+        object.__setattr__(system, "tracker", modules.service("observability.trace", actor="host"))
     return system

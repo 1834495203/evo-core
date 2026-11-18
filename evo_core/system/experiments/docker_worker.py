@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import json
-import os
 from pathlib import Path
 import subprocess
 from typing import Any
 from uuid import uuid4
 
 from ..domain import ExecutionResult, Job, document, encode
-from ..storage.artifacts import ArtifactStore, relative_path
+from ..storage.artifacts import ArtifactStore
 from ..storage.sqlite import SqliteResearchStore
 from .worker import LocalPythonWorker
 
@@ -98,6 +96,7 @@ class DockerExperimentWorker:
         if workspace.exists():
             workspace = self.root / f"{job.id}_{uuid4().hex[:6]}"
         self.artifacts.materialize(job.manifest, workspace)
+        staged = self._local.stage_inputs(job, workspace)
         stdout_path, stderr_path = workspace / "stdout.log", workspace / "stderr.log"
         name = f"evo-exp-{uuid4().hex[:10]}"
         cmd = [
@@ -153,23 +152,7 @@ class DockerExperimentWorker:
         }
         metrics: dict[str, Any] = {}
         if returncode == 0 and not error:
-            try:
-                metric_file = workspace / relative_path(job.spec.get("metrics_path", "outputs/metrics.json"))
-                outputs = workspace / metric_file.relative_to(workspace).parts[0]
-                if not metric_file.resolve().is_relative_to(workspace) or metric_file.is_symlink():
-                    raise ValueError("Metric output escapes workspace")
-                metrics = json.loads(metric_file.read_text(encoding="utf-8"))
-                if not isinstance(metrics, dict) or not metrics:
-                    raise ValueError("outputs/metrics.json must be a nonempty JSON object")
-                encode(metrics)
-                for path in sorted(outputs.rglob("*")):
-                    if path.is_symlink() or not path.resolve().is_relative_to(workspace):
-                        raise ValueError("Output symlinks are not supported")
-                    if path.is_file():
-                        artifacts[path.relative_to(workspace).as_posix()] = self.artifacts.put(path.read_bytes())
-            except (OSError, ValueError) as exc:
-                error = f"Invalid experiment output: {exc}"
-                metrics = {}
+            metrics, error = self._local.archive_outputs(workspace, job, artifacts, staged)
         elif not error:
             error = f"Docker exited with code {returncode}"
         return ExecutionResult("failed" if error else "succeeded", returncode, metrics, artifacts, error)

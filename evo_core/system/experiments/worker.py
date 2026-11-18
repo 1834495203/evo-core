@@ -16,9 +16,19 @@ import threading
 from typing import Any, Callable
 from uuid import uuid4
 
-from ..domain import ExecutionResult, Job, document, encode
+from ..domain import ExecutionResult, Job, checks_passed, digest, document, encode
 from ..storage.artifacts import ArtifactStore, relative_path
+from ..storage.datasets import mount_data_assets
 from ..storage.sqlite import SqliteResearchStore
+
+
+_METADATA_ARTIFACTS = frozenset({
+    "stdout.log",
+    "stderr.log",
+    "execution.json",
+    "executor.json",
+    "outputs/_archive_overflow.json",
+})
 
 
 class LocalPythonWorker:
@@ -30,10 +40,12 @@ class LocalPythonWorker:
         worker_id: str,
         *,
         python_executable: str | None = None,
+        max_archive_bytes: int = 40_000_000,
     ):
         self.store, self.artifacts = store, artifacts
         self.root, self.worker_id = root.resolve(), worker_id
         self.python_executable = python_executable or sys.executable
+        self.max_archive_bytes = int(max_archive_bytes)
         self.root.mkdir(parents=True, exist_ok=True)
 
     def run_once(self, study_id: str | None = None) -> Job | None:
@@ -51,11 +63,133 @@ class LocalPythonWorker:
             finished = self.store.verify_job(finished.id, check_rec, self.worker_id)
         return finished
 
+    def stage_inputs(self, job: Job, workspace: Path) -> dict[str, str]:
+        """Materialize read-only outputs from declared input_jobs and verified data_assets."""
+        input_jobs = tuple(job.spec.get("input_jobs") or ())
+        data_assets = tuple(job.spec.get("data_assets") or ())
+        staged: dict[str, str] = {}
+        if data_assets:
+            staged.update(mount_data_assets(data_assets, workspace))
+        if not input_jobs:
+            return staged
+
+        input_meta: list[dict[str, Any]] = []
+        own_metrics_path = relative_path(job.spec.get("metrics_path", "outputs/metrics.json")).as_posix()
+
+        for input_id in input_jobs:
+            src_job = self.store.get_job(input_id)
+            res = src_job.result or {}
+            archived = res.get("artifacts") or {}
+            input_meta.append(
+                {
+                    "job_id": src_job.id,
+                    "name": src_job.spec.get("name", ""),
+                    "purpose": (src_job.spec or {}).get("purpose", ""),
+                    "status": src_job.status,
+                    "checks_passed": checks_passed(src_job),
+                    "metrics": res.get("metrics", {}),
+                    "artifacts": sorted(archived.keys()),
+                }
+            )
+            for rel_name, blob_hash in archived.items():
+                if rel_name in _METADATA_ARTIFACTS:
+                    continue
+                raw = self.artifacts.read(blob_hash)
+                short = rel_name[len("outputs/"):] if rel_name.startswith("outputs/") else rel_name
+                short_rel = relative_path(short)
+                for mount_root in ("inputs", "results"):
+                    mount_rel = f"{mount_root}/{input_id}/{short_rel.as_posix()}"
+                    target = workspace / mount_root / input_id / short_rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(raw)
+                    staged[mount_rel] = blob_hash
+                if (
+                    rel_name.startswith(("outputs/", "results/"))
+                    and rel_name != own_metrics_path
+                    and rel_name not in job.manifest
+                ):
+                    orig_rel = relative_path(rel_name)
+                    orig_target = workspace / orig_rel
+                    orig_target.parent.mkdir(parents=True, exist_ok=True)
+                    orig_target.write_bytes(raw)
+                    staged[orig_rel.as_posix()] = blob_hash
+
+        inputs_manifest_path = workspace / "inputs" / "input_jobs.json"
+        inputs_manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_bytes = encode({"jobs": input_meta}).encode("utf-8")
+        inputs_manifest_path.write_bytes(manifest_bytes)
+        staged["inputs/input_jobs.json"] = digest(manifest_bytes)
+        return staged
+
+    def archive_outputs(
+        self,
+        workspace: Path,
+        job: Job,
+        artifacts: dict[str, str],
+        staged: dict[str, str] | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        """Validate metrics_path and archive output files without letting archive size fail computation."""
+        staged_map = staged or {}
+        try:
+            metric_rel_path = relative_path(job.spec.get("metrics_path", "outputs/metrics.json"))
+            metric_file = workspace / metric_rel_path
+            if not metric_file.resolve().is_relative_to(workspace) or metric_file.is_symlink():
+                raise ValueError("Metric output escapes workspace")
+            metrics = json.loads(metric_file.read_text(encoding="utf-8"))
+            if not isinstance(metrics, dict) or not metrics:
+                raise ValueError("Declared metrics_path must contain a nonempty JSON object")
+            encode(metrics)  # Reject NaN and Infinity; do not silently create invalid evidence.
+
+            metric_rel = metric_file.relative_to(workspace).as_posix()
+            metric_bytes = metric_file.read_bytes()
+            artifacts[metric_rel] = self.artifacts.put(metric_bytes)
+            total = len(metric_bytes)
+
+            search_roots: list[Path] = []
+            primary_root = workspace / metric_file.relative_to(workspace).parts[0]
+            for cand_root in (primary_root, workspace / "outputs", workspace / "results", workspace / "figures"):
+                if cand_root.exists() and cand_root not in search_roots:
+                    search_roots.append(cand_root)
+
+            candidates: dict[str, tuple[int, Path]] = {}
+            for root_dir in search_roots:
+                if root_dir.is_symlink() or not root_dir.resolve().is_relative_to(workspace):
+                    raise ValueError("Output symlinks are not supported")
+                for path in sorted(root_dir.rglob("*")):
+                    if path.is_symlink() or not path.resolve().is_relative_to(workspace):
+                        raise ValueError("Output symlinks are not supported")
+                    if not path.is_file():
+                        continue
+                    rel_posix = path.relative_to(workspace).as_posix()
+                    if rel_posix == metric_rel:
+                        continue
+                    candidates[rel_posix] = (path.stat().st_size, path)
+
+            overflow: list[dict[str, Any]] = []
+            for rel_posix, (size_bytes, path) in sorted(candidates.items(), key=lambda kv: (kv[1][0], kv[0])):
+                data = path.read_bytes()
+                if rel_posix in staged_map and digest(data) == staged_map[rel_posix]:
+                    continue
+                if total + len(data) <= self.max_archive_bytes:
+                    total += len(data)
+                    artifacts[rel_posix] = self.artifacts.put(data)
+                else:
+                    overflow.append({"path": rel_posix, "size_bytes": len(data)})
+
+            if overflow:
+                artifacts["outputs/_archive_overflow.json"] = self.artifacts.put(
+                    encode({"limit_bytes": self.max_archive_bytes, "skipped_files": overflow}).encode("utf-8")
+                )
+            return metrics, ""
+        except (OSError, ValueError) as exc:
+            return {}, f"Invalid experiment output: {exc}"
+
     def execute(self, job: Job) -> ExecutionResult:
         workspace = self.root / job.id
         if workspace.exists():
             workspace = self.root / f"{job.id}_{uuid4().hex[:6]}"
         self.artifacts.materialize(job.manifest, workspace)
+        staged = self.stage_inputs(job, workspace)
         stdout_path, stderr_path = workspace / "stdout.log", workspace / "stderr.log"
         entry = ["-m", job.spec["entrypoint"][:-3].replace("/", ".")] if job.spec.get("module") else [job.spec["entrypoint"]]
         command = [self.python_executable, *entry, *job.spec["args"]]
@@ -79,33 +213,18 @@ class LocalPythonWorker:
                      "stderr.log": self.artifacts.put(stderr_path.read_bytes())}
         artifacts["execution.json"] = self.artifacts.put(encode({
             "python": sys.version, "executable": self.python_executable, "command": command,
+            "cwd": str(workspace),
             "seed": job.spec["seed"], "protocol": job.spec["protocol"],
             "data_version": job.spec["data_version"], "manifest": job.manifest,
+            "input_jobs": list(job.spec.get("input_jobs") or ()),
+            "data_assets": [
+                {k: a[k] for k in ("id", "name", "version", "mount_path", "sha256", "size_bytes", "file_count") if k in a}
+                for a in (job.spec.get("data_assets") or ())
+            ],
         }).encode())
-        metrics = {}
+        metrics: dict[str, Any] = {}
         if returncode == 0 and not error:
-            try:
-                metric_file = workspace / relative_path(job.spec.get("metrics_path", "outputs/metrics.json"))
-                outputs = workspace / metric_file.relative_to(workspace).parts[0]
-                if not metric_file.resolve().is_relative_to(workspace) or metric_file.is_symlink():
-                    raise ValueError("Metric output escapes workspace")
-                metrics = json.loads(metric_file.read_text(encoding="utf-8"))
-                if not isinstance(metrics, dict) or not metrics:
-                    raise ValueError("Declared metrics_path must contain a nonempty JSON object")
-                encode(metrics)  # Reject NaN and Infinity; do not silently create invalid evidence.
-                total = 0
-                for path in sorted(outputs.rglob("*")):
-                    if path.is_symlink() or not path.resolve().is_relative_to(workspace):
-                        raise ValueError("Output symlinks are not supported")
-                    if path.is_file():
-                        data = path.read_bytes()
-                        total += len(data)
-                        if total > 40_000_000:
-                            raise ValueError("Development output archive exceeds 40 MB")
-                        artifacts[path.relative_to(workspace).as_posix()] = self.artifacts.put(data)
-            except (OSError, ValueError) as exc:
-                error = f"Invalid experiment output: {exc}"
-                metrics = {}
+            metrics, error = self.archive_outputs(workspace, job, artifacts, staged)
         elif not error:
             error = f"Python exited with code {returncode}"
         return ExecutionResult("failed" if error else "succeeded", returncode, metrics, artifacts, error)
@@ -125,6 +244,7 @@ class LocalPythonWorker:
         if check_dir.exists():
             check_dir = self.root / f"{job.id}_check_{len(job.checks) + 1}_{uuid4().hex[:6]}"
         self.artifacts.materialize(job.manifest, check_dir)
+        self.stage_inputs(job, check_dir)
 
         result = job.result or {}
         archived = result.get("artifacts") or {}

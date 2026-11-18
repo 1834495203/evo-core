@@ -1,5 +1,6 @@
 """Research recording is automatic persistence, not a prescribed scientific workflow."""
 from dataclasses import asdict
+import json
 from pathlib import Path
 
 from evo_core.config import CoreConfig
@@ -65,6 +66,8 @@ def test_file_writing_and_editing_create_durable_drafts_not_scientific_sources(t
         ledger = session.ctx.research_system.queries.snapshot(session.ctx.study_id)["records"]
         assert [r["kind"] for r in ledger] == ["document", "document"]
         assert session.invoke("list_papers", {}).data == []
+        events = [json.loads(ln) for ln in (Path(cfg.run_dir) / "events.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert not any(e.get("event") == "tool_completed" and e.get("tool") == "read_long_term_note" and e.get("status") != "completed" for e in events)
     finally:
         session.close()
     later_cfg = CoreConfig(workspace=cfg.workspace, run_dir=str(tmp_path / "later"))
@@ -85,8 +88,13 @@ def remote_notes(ctx):
     def get(call, args):
         try: return Result(data=ctx.storage.get(args["record_id"] + ".json"))
         except FileNotFoundError: return Result.failure("not_found", "No note")
+    def search(call, args):
+        rows = [json.loads(p.read_text(encoding="utf-8")) for p in ctx.storage.path(".").glob("*.json")]
+        return Result(data=[r for r in rows if args.get("query", "") in r["text"] and
+                            (not args.get("kind") or r["kind"] == args["kind"])])
     return Module(REMOTE, (Export("notes.store", "put", put, {"type": "object"}, {"type": "object"}, ("notes.write",)),
-                           Export("notes.store", "get", get, {"type": "object"}, {"type": "object"}, ("notes.read",))))
+                           Export("notes.store", "get", get, {"type": "object"}, {"type": "object"}, ("notes.read",)),
+                           Export("notes.store", "search", search, {"type": "object"}, {"type": "array"}, ("notes.read",))))
 
 
 def test_native_workspace_capture_works_with_a_replaced_notes_provider(tmp_path):

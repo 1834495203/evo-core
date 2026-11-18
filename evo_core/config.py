@@ -28,6 +28,8 @@ class CompactorPluginConfig:
     trigger_ratio: float = 0.72
     keep_recent_messages: int = 10
     max_tool_result_chars: int = 12_000
+    edit_ratio: float = 0.50
+    keep_recent_tools: int = 5
 
 
 @dataclass
@@ -125,6 +127,7 @@ class CoreConfig:
     max_output_chars: int = 24_000
 
     plugins: PluginsConfig = field(default_factory=PluginsConfig)
+    researcher_tools: str = "legacy"  # single | focused | legacy
 
     def resolved_api_credentials(self, env_file: Path | None = None) -> tuple[str, str]:
         """Resolve (api_key, base_url) from config, environment, or .env without mutating env."""

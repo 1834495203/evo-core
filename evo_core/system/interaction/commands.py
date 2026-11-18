@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 import json
 
-from ..domain import encode, identity, now
+from ..domain import encode, now
 from ..storage.sqlite import SqliteResearchStore
 
 
@@ -18,7 +18,7 @@ class UserCommandInbox:
             raise ValueError("Unknown user command")
         if kind in {"suggestion", "change_direction"} and not text.strip():
             raise ValueError("A suggestion or new direction requires text")
-        command_id = identity("cmd")
+        command_id = self.store.next_id("cmd")
         body = {"id": command_id, "study_id": study_id, "kind": kind, "text": text,
                 "expected_plan_version": expected_plan_version, "status": "pending", "created_at": now()}
         with self.store.connection(write=True) as db:

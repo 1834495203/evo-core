@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass
@@ -89,6 +90,7 @@ class ResearchKernel:
         )
         self.bg_manager = BackgroundProcessManager(self.sandbox)
         self.on_event = on_event
+        self._emit_lock = threading.Lock()
 
         from .plugins import load_plugins
 
@@ -108,14 +110,15 @@ class ResearchKernel:
                 getattr(self.llm, "api_key", None),
             )
         )
-        with (self.run_dir / "events.jsonl").open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(safe, ensure_ascii=False) + "\n")
+        with self._emit_lock:
+            with (self.run_dir / "events.jsonl").open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(safe, ensure_ascii=False) + "\n")
         from .runtime.host import EXPORTING_TRACE
         if self.modules is not None and self.modules.has_capability("observability.trace") and not EXPORTING_TRACE.get():
             token = EXPORTING_TRACE.set(True)
             try:
                 with self.llm.scope("host"):
-                    self.modules.service("observability.trace").log_span(kind, safe)
+                    self.modules.service("observability.trace").log_span(kind=kind, payload=safe)
             except Exception as exc:
                 self._export_error("tracing", exc)
             finally:
@@ -138,26 +141,28 @@ class ResearchKernel:
                 with self.llm.scope("host"):
                     tracer = self.modules.service("observability.trace")
                     if hasattr(tracer, "log_llm_call"):
-                        tracer.log_llm_call(identity.actor_id, sequence, messages, response,
+                        tracer.log_llm_call(actor=identity.actor_id, call_num=sequence, request_messages=messages, response=response,
                                             duration_ms=duration, parent_span_id=identity.parent_call_id)
             except Exception as exc:
                 self._export_error("tracing", exc)
             finally:
                 EXPORTING_TRACE.reset(token)
 
-    def _save_state(self, state: RunState) -> None:
+    def _checkpoint_state(self, state: RunState) -> None:
+        from .runtime.checkpoint import write_checkpoint
+
         state.metadata["model_calls_by_actor"] = self.llm.counts_snapshot()
         state.metadata["all_model_usage"] = self.llm.usage_snapshot()
+        state.elapsed_seconds = round(time.time() - state.started_at, 2)
+        write_checkpoint(self.run_dir / "state.json", asdict(state), getattr(self.llm, "api_key", None))
+
+    def _save_state(self, state: RunState) -> None:
+        from .runtime.checkpoint import write_checkpoint
+
+        self._checkpoint_state(state)
         if self.modules is not None and self.modules.has_capability("conversation.context"):
             with self.llm.scope("host"):
-                self.modules.service("conversation.context").save(state.run_id, "researcher", state.messages)
-        state.elapsed_seconds = round(time.time() - state.started_at, 2)
-        state_file = self.run_dir / "state.json"
-        raw = json.dumps(asdict(state), ensure_ascii=False, indent=2, default=str)
-        state_file.write_text(
-            redact_secret(raw, getattr(self.llm, "api_key", None)),
-            encoding="utf-8",
-        )
+                self.modules.service("conversation.context").save(session=state.run_id, role="researcher", messages=state.messages)
         summary = {
             "run_id": state.run_id,
             "status": state.status,
@@ -180,10 +185,7 @@ class ResearchKernel:
             "total_model_calls": sum(self.llm.counts_snapshot().values()),
             "all_model_usage": self.llm.usage_snapshot(),
         }
-        (self.run_dir / "summary.json").write_text(
-            json.dumps(summary, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        write_checkpoint(self.run_dir / "summary.json", summary, getattr(self.llm, "api_key", None))
 
     def _save_trace(self, call_num: int, req_msgs: list[dict[str, Any]], resp: LLMResponse) -> None:
         secret = getattr(self.llm, "api_key", None)
@@ -248,7 +250,7 @@ class ResearchKernel:
 
     def execute_tool_with_hooks(
         self, state, ctx, tool_registry, tool_name, arguments, *, call_num=0,
-        actor="main", run_after_hooks=True, fallback_tool=None, return_result=False, parent_identity=None,
+        actor="main", run_after_hooks=True, fallback_tool=None, return_result=False, return_pair=False, parent_identity=None,
     ):
         from .runtime.dispatch import invoke_tool
         from .runtime.contracts import Result
@@ -261,7 +263,10 @@ class ResearchKernel:
             tool = tool_registry.get(tool_name) or fallback_tool
             if tool is None:
                 result = Result.failure("tool_missing", tool_name)
-                return result if return_result else f"Unknown tool '{tool_name}'"
+                text = f"Unknown tool '{tool_name}'"
+                if return_pair:
+                    return result, text
+                return result if return_result else text
             annotate_tool(tool, ctx.module_registry)
             with call_scope(replace(parent_identity or CURRENT_CALL.get() or self.host.identity, actor_id=actor)):
                 result, text = invoke_tool(self.host, tool, arguments, lambda: self._execute_tool_with_hooks(
@@ -269,6 +274,8 @@ class ResearchKernel:
                     run_after_hooks=run_after_hooks, fallback_tool=fallback_tool))
             if result.error and result.error.code == "permission_denied":
                 self._emit("tool_blocked", call=call_num, tool=tool_name, actor=actor, source="permissions", reason=result.error.message)
+            if return_pair:
+                return result, text
             return result if return_result else text
         finally:
             ctx.actor = previous
@@ -377,6 +384,48 @@ class ResearchKernel:
             updated.append({"role": "user", "content": notices_block})
         return updated
 
+    def _recover_tool_batch(self, state, researcher, receipts):
+        turn = state.metadata.get("pending_tool_turn")
+        if turn is None:
+            return
+        assistant_index = next((i for i in range(len(state.messages) - 1, -1, -1)
+                                if state.messages[i]["role"] == "assistant"), None)
+        if assistant_index is None:
+            state.metadata.pop("pending_tool_turn")
+            return
+        assistant = state.messages[assistant_index]
+        existing = {msg["tool_call_id"]: msg for msg in state.messages[assistant_index + 1:]
+                    if msg["role"] == "tool" and "tool_call_id" in msg}
+        restored = []
+        for index, call in enumerate(assistant.get("tool_calls", [])):
+            call_id, name = call["id"], call["function"]["name"]
+            if call_id in existing:
+                restored.append(existing[call_id])
+                continue
+            key = receipts.key(turn, index, call_id)
+            record = receipts.get(key)
+            if record:
+                state.tool_calls_total = max(state.tool_calls_total, record.get("tool_calls_total", 0))
+            if record is None:
+                result = {"status": "not_started", "message": "This tool call was interrupted before it started."}
+            elif "result" in record:
+                result = record["result"]
+            else:
+                try:
+                    recovered = researcher.recover_tool(record)
+                except (OSError, RuntimeError, ValueError, KeyError) as exc:
+                    recovered = {"status": "unconfirmed", "request_key": key, "message": str(exc)}
+                result = recovered or {"status": "unconfirmed", "request_key": key,
+                                       "message": "No durable result was found. Inspect existing state before retrying."}
+                status = "recovered" if result.get("recovered") else "unconfirmed"
+                receipts.complete(record, json.dumps(result, ensure_ascii=False), status=status)
+            content = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+            restored.append({"role": "tool", "tool_call_id": call_id, "name": name, "content": content})
+            self._emit("tool_restored", tool=name, request_key=key,
+                       status="not_started" if record is None else "reconciled")
+        state.messages[assistant_index + 1:] = restored
+        state.metadata.pop("pending_tool_turn")
+
     def run(
         self,
         task_prompt: str,
@@ -405,7 +454,7 @@ class ResearchKernel:
         self.modules = ctx.module_registry
         if resume and len(state.messages) <= 1 and self.modules is not None and self.modules.has_capability("conversation.context"):
             with self.llm.scope("host"):
-                saved_msgs = self.modules.service("conversation.context").load(state.run_id, "researcher")
+                saved_msgs = self.modules.service("conversation.context").load(session=state.run_id, role="researcher")
             if saved_msgs:
                 state.messages = list(saved_msgs)
 
@@ -421,23 +470,41 @@ class ResearchKernel:
             run_after_hooks=True,
             fallback_tool=fallback,
         )
-        tool_schemas = [t.openai_schema() for t in tool_registry.values() if self.host.policy.permits("main", t.permissions)]
-
         plugin_sections: list[str] = []
-        for plugin in self.plugins:
-            sec = plugin.system_prompt_section(state, ctx)
-            if sec:
-                plugin_sections.append(sec)
-        if self.modules is not None:
-            plugin_sections.extend(self.modules.system_prompt_sections(state, ctx))
-        system_prompt = assemble_system_prompt(plugin_sections, rubric=rubric)
+        researcher = None
+        receipts = None
+        if self.config.researcher_tools in {"single", "focused"} and ctx.study_id and ctx.research_system and self.modules:
+            from .application.researcher import ResearcherTools, RESEARCHER_PROMPT, SINGLE_AGENT_PROMPT
+
+            researcher = ResearcherTools(ctx, self, tool_registry)
+            if researcher.single:
+                from .runtime.checkpoint import ToolReceipts
+
+                receipts = ToolReceipts(self.run_dir, state.run_id, getattr(self.llm, "api_key", None))
+            model_tools = {t.name: t for t in researcher.tools()}
+            ctx.tool_specs = {**tool_registry, **model_tools}
+            system_prompt = SINGLE_AGENT_PROMPT if self.config.researcher_tools == "single" else RESEARCHER_PROMPT
+            if rubric:
+                system_prompt += "\n\nAdditional research and delivery requirements:\n" + rubric
+        else:
+            model_tools = tool_registry
+            for plugin in self.plugins:
+                sec = plugin.system_prompt_section(state, ctx)
+                if sec:
+                    plugin_sections.append(sec)
+            if self.modules is not None:
+                plugin_sections.extend(self.modules.system_prompt_sections(state, ctx))
+            system_prompt = assemble_system_prompt(plugin_sections, rubric=rubric)
+        tool_schemas = [t.openai_schema() for t in model_tools.values() if self.host.policy.permits("main", t.permissions)]
+        if researcher and researcher.single:
+            state.metadata["tool_schema_tokens"] = int(len(json.dumps(tool_schemas, ensure_ascii=False)) / 3.5)
         self._emit(
             "run_start",
             run_id=state.run_id,
             study_id=state.study_id,
             model=self.config.model,
             plugins=[p.name for p in self.plugins],
-            tools=list(tool_registry.keys()),
+            tools=[schema["function"]["name"] for schema in tool_schemas],
             system_prompt_chars=len(system_prompt),
         )
 
@@ -447,6 +514,10 @@ class ResearchKernel:
         repeat_error_streak = 0
 
         try:
+            if receipts and resume:
+                self._recover_tool_batch(state, researcher, receipts)
+            if researcher:
+                self._save_state(state)
             while True:
                 if state.metadata.get("budget_stop_requested"):
                     state.status = "stopped"
@@ -461,6 +532,8 @@ class ResearchKernel:
                     outgoing = plugin.before_model_call(state, outgoing, ctx)
                 if self.modules is not None:
                     outgoing = self.modules.before_model_call(state, outgoing, ctx)
+                if researcher and not state.metadata.get("user_pause_requested") and not state.metadata.get("budget_stop_requested"):
+                    researcher.before_model()
                 outgoing = self._append_notices(state, outgoing)
 
                 if state.metadata.get("user_pause_requested"):
@@ -505,7 +578,7 @@ class ResearchKernel:
                             "role": "user",
                             "content": (
                                 "[Recovery] Your previous response exceeded the output token limit "
-                                "and truncated a tool call. Split large writes into smaller modules or use edit_file."
+                                "and truncated a tool call. Retry with shorter tool arguments."
                             ),
                         }
                     )
@@ -529,7 +602,19 @@ class ResearchKernel:
                 state.messages.append(assistant_msg)
 
                 if resp.tool_calls:
-                    for tc in resp.tool_calls:
+                    if receipts:
+                        state.metadata["pending_tool_turn"] = call_num
+                        self._checkpoint_state(state)
+                    for index, tc in enumerate(resp.tool_calls):
+                        record = None
+                        if receipts:
+                            ctx.tool_request_key = receipts.key(call_num, index, tc.id)
+                            record = receipts.begin(
+                                ctx.tool_request_key, turn=call_num, index=index, call_id=tc.id, name=tc.name,
+                                arguments=tc.arguments if not tc.parse_error else tc.arguments_raw,
+                                plan_version=state.metadata.get("model_plan_version"),
+                            )
+                        res_obj = None
                         if tc.parse_error:
                             state.tool_calls_total += 1
                             result = f"Tool call argument error for '{tc.name}': {tc.parse_error}"
@@ -542,18 +627,26 @@ class ResearchKernel:
                                 ok=False,
                             )
                         else:
-                            result = self.execute_tool_with_hooks(
+                            res_obj, result = self.execute_tool_with_hooks(
                                 state,
                                 ctx,
-                                tool_registry,
+                                model_tools,
                                 tc.name,
                                 tc.arguments,
                                 call_num=call_num,
                                 actor="main",
                                 parent_identity=getattr(resp, "call_identity", None),
                                 run_after_hooks=False,
+                                return_pair=True,
                             )
+                            tool_def = model_tools.get(tc.name)
+                            if tool_def is not None and tool_def.wire_result and res_obj is not None:
+                                result = json.dumps(res_obj.wire(), ensure_ascii=False)
 
+                        if record:
+                            record["tool_calls_total"] = state.tool_calls_total
+                            receipts.complete(record, result)
+                            ctx.tool_request_key = None
                         state.messages.append(
                             {
                                 "role": "tool",
@@ -562,20 +655,30 @@ class ResearchKernel:
                                 "content": result,
                             }
                         )
-                        if not result.startswith("[TOOL BLOCKED"):
+                        blocked = result.startswith("[TOOL BLOCKED") or (
+                            res_obj is not None and res_obj.error is not None and res_obj.error.code == "permission_denied"
+                        )
+                        if not blocked:
                             for plugin in self.plugins:
                                 plugin.after_tool_call(state, tc.name, tc.arguments, result, ctx)
                             if self.modules is not None:
                                 self.modules.after_tool_call(state, tc.name, tc.arguments, result, ctx)
 
-                        # Loop-guard against stuck identical failing calls
+                        # Loop-guard against stuck identical failing calls using structured Result first
                         sig = (tc.name, tc.arguments_raw)
-                        failed = "failed with exit code" in result or result.startswith(
-                            ("Error:", "[TOOL ERROR]", "[TOOL BLOCKED")
+                        err_code = res_obj.error.code if res_obj is not None and res_obj.error is not None else ""
+                        failed = (res_obj is not None and res_obj.status == "failed") or (
+                            "failed with exit code" in result
+                            or result.startswith(("Error:", "[TOOL ERROR]", "[TOOL BLOCKED"))
                         )
                         if failed and sig == last_call_sig:
                             repeat_error_streak += 1
-                            if repeat_error_streak >= 4:
+                            if err_code in {"permission_denied", "schema_invalid", "delegation_denied"} and repeat_error_streak >= 2:
+                                state.add_notice(
+                                    f"Tool '{tc.name}' failed repeatedly with non-retryable error '{err_code}'. "
+                                    "Fix the arguments or use an allowed alternative rather than retrying identically."
+                                )
+                            elif repeat_error_streak >= 4:
                                 state.add_notice(
                                     f"Tool '{tc.name}' failed identically {repeat_error_streak} times. "
                                     "Do not repeat the same call; diagnose the root cause or try a different approach."
@@ -587,6 +690,7 @@ class ResearchKernel:
                             last_call_sig = None
                             repeat_error_streak = 0
 
+                    state.metadata.pop("pending_tool_turn", None)
                     self._save_state(state)
                     if state.metadata.get("user_pause_requested"):
                         state.status = "paused"
@@ -598,6 +702,10 @@ class ResearchKernel:
                 # they cannot require another model turn or approve scientific conclusions.
                 final_text = resp.content or ""
                 finish_issues: list[str] = []
+                if researcher:
+                    issue = researcher.finish(final_text)
+                    if issue:
+                        finish_issues.append(f"[delivery] {issue}")
                 for plugin in self.plugins:
                     try:
                         decision: TurnDecision = plugin.after_agent_finish(state, final_text, ctx)
@@ -642,6 +750,11 @@ class ResearchKernel:
                 elapsed_seconds=state.elapsed_seconds,
             )
             if self.modules is not None:
+                if hasattr(self.modules, "_coding_application_service"):
+                    try:
+                        self.modules._coding_application_service.shutdown()
+                    except Exception:
+                        pass
                 self.modules.close()
 
         return RunResult(

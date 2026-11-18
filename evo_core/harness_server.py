@@ -4,7 +4,6 @@ No model loop or API credentials required in this process. Stdout is MCP only.
 """
 import argparse
 import asyncio
-import json
 from threading import RLock
 
 from .config import load_config
@@ -24,11 +23,11 @@ class NoModel:
 
 class HarnessSession:
     """Shared tool boundary, state and checks; no duplicated experimental implementation."""
-    def __init__(self, config, task):
+    def __init__(self, config, task, *, llm_client=None):
         self.lock = RLock()
         self.harness = ResearchHarnessPlugin()
         self.kernel = ResearchKernel(config, plugins=[self.harness, LiteratureSearchPlugin(), SanityGatePlugin()],
-                                     llm_client=NoModel())
+                                     llm_client=llm_client if llm_client is not None else NoModel())
         self.ctx = self.kernel._build_ctx()
         self.state = self.kernel._build_initial_state(task, None, resume=True)
         from dataclasses import replace

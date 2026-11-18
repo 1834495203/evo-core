@@ -56,17 +56,31 @@ class SanityGatePlugin(BasePlugin):
         if tool_name not in {"run_in_background", "submit_experiment"}:
             return ToolCallDecision(action="allow")
 
-        submission_id = arguments.get("code_submission_id") if tool_name == "submit_experiment" else None
+        if ctx.config.researcher_tools == "single" and tool_name == "submit_experiment":
+            # A trial uses precisely the declared source. Other drafts and a prior
+            # global test receipt are irrelevant to this frozen experiment.
+            if scfg.check_python_syntax:
+                files = {*arguments.get("files", []), arguments.get("entrypoint"), arguments.get("check_entrypoint")}
+                try:
+                    for name in sorted(n for n in files if n and n.endswith(".py")):
+                        target = ctx.sandbox.resolve_path(name)
+                        ast.parse(target.read_bytes(), filename=name)
+                except (SyntaxError, OSError, ValueError) as exc:
+                    return ToolCallDecision(action="block", source=self.name, feedback=str(exc))
+            return ToolCallDecision(action="allow")
+
+        submission_id = (arguments.get("code_submission") or arguments.get("code_submission_id")) if tool_name == "submit_experiment" else None
         registry = ctx.module_registry or (ctx.research_system.modules if ctx.research_system else None)
         if submission_id and registry and registry.has_capability("code.implementation"):
-            coding = registry.service("code.implementation")
+            from ..application.coding import coding_service
+            coding = coding_service(registry, ctx.workspace)
             try:
                 submission = coding.inspect(submission_id)
                 manifest = submission["details"]["manifest"]
                 if scfg.check_python_syntax:
                     for name in manifest:
                         if name.endswith(".py"):
-                            ast.parse(coding.inspect(submission_id, name)["content"], filename=name)
+                            ast.parse(coding.inspect(submission["id"], name)["content"], filename=name)
                 receipt = submission["details"].get("validation") or {}
                 if scfg.enforce_test_before_sweep and not (
                     receipt.get("passed") is True and receipt.get("source_manifest") == manifest
@@ -96,8 +110,8 @@ class SanityGatePlugin(BasePlugin):
                 source=self.name,
                 feedback=(
                     f"Modified Python files {dirty} have not been verified with a test/sanity run since last edit. "
-                    "Test the declared code_submission_id with test_code_submission, or use execute(purpose='test') "
-                    "only in legacy execution mode."
+                    "Test the declared code_submission_id with test_code_submission, or run tests via execute(purpose='test') "
+                    "when coding review is disabled."
                 ),
             )
         if scfg.enforce_test_before_sweep and ctx.research_system is not None:
@@ -149,7 +163,7 @@ class SanityGatePlugin(BasePlugin):
                 state.metadata["tests_executed"] = int(state.metadata.get("tests_executed") or 0) + 1
                 state.metadata["tested_python_manifest"] = python_manifest(ctx.workspace)
 
-        if ctx.research_system is None and tool_name == "verify_experiment" and '"validity": "verified"' in result:
+        if ctx.research_system is None and tool_name == "verify_experiment" and '"checks_passed": true' in result:
             state.metadata["modified_py_since_test"] = []
             state.metadata["tests_executed"] = int(state.metadata.get("tests_executed") or 0) + 1
 

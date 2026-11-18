@@ -1,6 +1,7 @@
 import json
 from dataclasses import asdict
 from pathlib import Path
+import sys
 
 import pytest
 
@@ -108,9 +109,11 @@ def test_reviewer_approval_exact_code_version_and_role_boundary(tmp_path):
         run = {"purpose":"pilot", "entrypoint":"run.py", "protocol":"p1", "data_version":"d1"}
         submission = call("submit_code", task_id=task["id"], files=["run.py"], run=run)
         assert "TOOL ERROR" in session.call("submit_experiment", {**run, "files":["run.py"],"code_submission_id":submission["id"]})
+        review = session.kernel.execute_tool_with_hooks(session.state,session.ctx,session.tools,
+            "review_code_submission", {"submission_id":submission["id"],"approved":True,"notes":"self-review approve"},actor="subagent:coder")
+        assert json.loads(review)["details"]["reviewed_by"] == "subagent:coder"
         assert "TOOL BLOCKED" in session.kernel.execute_tool_with_hooks(session.state,session.ctx,session.tools,
-            "review_code_submission", {"submission_id":submission["id"],"approved":True,"notes":"approve"},actor="subagent:coder")
-        call("review_code_submission", submission_id=submission["id"], approved=True, notes="Reviewed")
+            "submit_experiment", {**run, "files":["run.py"],"code_submission_id":submission["id"]}, actor="subagent:coder")
         result = call("submit_experiment", **run, files=["run.py"], code_submission_id=submission["id"])
         assert result["metrics"] == {"value":2}
         source.write_text(source.read_text()+"\n# changed")
@@ -260,26 +263,26 @@ def test_strict_researcher_coder_separation_and_implement_handoff(tmp_path):
             # Researcher turns
             if self.step == 1:
                 return LLMResponse("", "", tool_calls=[
-                    _tc("r1", "write_file", {"file_path": "src/illegal.py", "content": "x=1"}),
+                    _tc("r1", "write_file", {"file_path": "coder/illegal.py", "content": "x=1"}),
                     _tc("r2", "submit_code", {"task_id": "none", "files": [], "run": {}}),
                 ])
             if self.step == 2:
                 return LLMResponse("", "", tool_calls=[
-                    _tc("r3", "create_coding_task", {"text": "Write src/run.py and src/check.py"}),
+                    _tc("r3", "create_coding_task", {"text": "Write src/run.py and src/check.py", "name": "handoff-task"}),
                 ])
             if self.step == 3:
-                task_id = re.findall(r'"id":\s*"(doc_[a-f0-9]+)"', all_txt)[-1]
+                task_id = re.findall(r'"id":\s*"(task-\d+)"', all_txt)[-1]
                 return LLMResponse("", "", tool_calls=[
-                    _tc("r4", "implement_coding_task", {"task_id": task_id, "instruction": "Follow spec"}),
+                    _tc("r4", "implement_coding_task", {"task_id": task_id, "instruction": "Follow spec", "wait": True}),
                 ])
             if not any(m.get("role") == "tool" and m.get("name") == "review_code_submission" for m in messages):
-                sub_id = re.findall(r'"submissions":\s*\[\s*"(doc_[a-f0-9]+)"', all_txt)[-1]
+                sub_id = re.findall(r'"submissions":\s*\[\s*"(sub-\d+)"', all_txt)[-1]
                 return LLMResponse("", "", tool_calls=[
                     _tc("r5", "inspect_code_submission", {"submission_id": sub_id, "file_path": "src/run.py"}),
                     _tc("r6", "review_code_submission", {"submission_id": sub_id, "approved": True, "notes": "Reviewed"}),
                 ])
             if not any(m.get("role") == "tool" and m.get("name") == "submit_experiment" for m in messages):
-                sub_id = re.findall(r'"submissions":\s*\[\s*"(doc_[a-f0-9]+)"', all_txt)[-1]
+                sub_id = re.findall(r'"submissions":\s*\[\s*"(sub-\d+)"', all_txt)[-1]
                 return LLMResponse("", "", tool_calls=[
                     _tc("r7", "submit_experiment", {
                         "purpose": "pilot", "entrypoint": "src/run.py", "protocol": "p1",
@@ -378,7 +381,7 @@ def test_unified_notes_experiment_annotation_and_short_exp_id_delivery(tmp_path)
         }))
         job_id = job["job_id"]
         session.call("annotate_experiment", {"job_id": job_id, "note": "Measured val=7 cleanly"})
-        polled = json.loads(session.call("poll_experiments", {"job_ids": [job_id]}))
+        polled = json.loads(session.call("poll_experiments", {"experiments": [job_id]}))
         assert polled[0]["notes"] and polled[0]["notes"][0]["text"] == "Measured val=7 cleanly"
         session.call("verify_experiment", {"job_id": job_id, "check_entrypoint": "chk.py"})
 
@@ -387,6 +390,161 @@ def test_unified_notes_experiment_annotation_and_short_exp_id_delivery(tmp_path)
         snap = session.ctx.research_system.queries.snapshot(session.ctx.study_id)
         assert delivery_issues(snap, report) == []
         archived = json.loads(session.call("archive_research_report", {"content": report, "refs": [job_id]}))
-        assert archived["record_id"].startswith("note_")
+        assert archived["record_id"].startswith("note-")
+    finally:
+        session.close()
+
+
+def test_authorize_allows_metadata_overrides_but_rejects_behavioral_changes(tmp_path):
+    from dataclasses import asdict
+    from evo_core.modules.local import LocalCoding
+    from evo_core.system.domain import ExperimentSpec
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "run.py").write_text("print('ok')", encoding="utf-8")
+    coding = LocalCoding(tmp_path / "coding", require_review=True)
+    task = coding.task("Test authorize flexibility")
+    approved_run = asdict(
+        ExperimentSpec("Old wording", str(ws), ("run.py",), "run.py", "p1", "d1", timeout_seconds=60)
+    )
+    approved_run.pop("source_dir")
+    approved_run.pop("files")
+    sub = coding.submit(task["id"], str(ws), ["run.py"], approved_run)
+    coding.review(sub["id"], True, "approved", actor="main")
+
+    # Changing purpose, timeout_seconds, or parent_id is allowed without re-approval.
+    spec_ok = ExperimentSpec(
+        purpose="Updated descriptive wording",
+        source_dir=str(ws),
+        files=("run.py",),
+        entrypoint="run.py",
+        protocol="p1",
+        data_version="d1",
+        timeout_seconds=120,
+        parent_id="exp_prev",
+    )
+    manifest = coding.authorize(sub["id"], spec_ok)
+    assert "run.py" in manifest
+
+    # Changing behavioral fields like args or protocol is still rejected.
+    spec_bad = ExperimentSpec(
+        purpose="Old wording",
+        source_dir=str(ws),
+        files=("run.py",),
+        entrypoint="run.py",
+        protocol="p2",
+        data_version="d1",
+        args=("--fast",),
+    )
+    with pytest.raises(ValueError, match="differs from the approved submission"):
+        coding.authorize(sub["id"], spec_bad)
+
+
+def test_native_coder_supports_terminal_pure_dialogue_and_policy_boundaries(tmp_path):
+    from evo_core.llm import LLMResponse, ToolCallRequest
+    import sys
+
+    class InspectingCoderLLM:
+        api_key = "test-key"
+        calls = 0
+
+        def complete(self, messages, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                args = {"command": f'"{sys.executable}" -c "print(6 * 7)"'}
+                return LLMResponse("", "", tool_calls=[ToolCallRequest("c1", "run_command", json.dumps(args), args)])
+            last_tool = next(m for m in reversed(messages) if m.get("role") == "tool")
+            assert "42" in last_tool["content"]
+            return LLMResponse("Verified via run_command without file edits: 6 * 7 = 42.", "")
+
+    cfg = CoreConfig(
+        workspace=str(tmp_path / "ws"),
+        run_dir=str(tmp_path / "meta"),
+        science_python=str(Path(sys.executable).parent),
+        modules={"coding": {"factory": "evo_core.modules.native:coding_factory", "options": {"require_review": True}}},
+    )
+    session = HarnessSession(cfg, "Native coder terminal & policy check", llm_client=InspectingCoderLLM())
+    try:
+        assert session.ctx.module_registry.host.policy.permits("coder", ("process.execute",))
+        assert session.ctx.module_registry.host.policy.permits("coder", ("code.approve",))
+        assert not session.ctx.module_registry.host.policy.permits("coder", ("experiment.submit",))
+
+        task = session.invoke("create_coding_task", {"text": "Compute 6*7 and explain without editing files.", "name": "calc-check"}).data
+        res = session.invoke("implement_coding_task", {"task_id": "calc-check", "wait": True})
+        assert res.status == "completed", res.error
+        assert "42" in res.data["output"]
+        assert res.data["changed_files"] == []
+
+        review_res = session.kernel.execute_tool_with_hooks(
+            session.state, session.ctx, session.tools,
+            "inspect_coding_workspace", {"task_id": "calc-check"},
+            actor="coder", return_result=True,
+        )
+        assert review_res.status == "completed"
+        denied_submit = session.kernel.execute_tool_with_hooks(
+            session.state, session.ctx, session.tools,
+            "submit_experiment", {"purpose": "x", "entrypoint": "run.py", "protocol": "p", "data_version": "d"},
+            actor="coder", return_result=True,
+        )
+        assert denied_submit.error.code == "permission_denied"
+    finally:
+        session.close()
+
+
+def test_native_coder_update_plan_and_unrestricted_workspace_inspection(tmp_path):
+    from evo_core.llm import LLMResponse, ToolCallRequest
+
+    class PlanningCoderLLM:
+        api_key = "test-key"
+        calls = 0
+
+        def complete(self, messages, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                args = {
+                    "steps": [
+                        {"title": "Inspect layout", "status": "in_progress"},
+                        {"title": "Prepare artifact", "status": "todo"},
+                    ]
+                }
+                return LLMResponse("", "", tool_calls=[ToolCallRequest("p1", "update_plan", json.dumps(args), args)])
+            if self.calls == 2:
+                cmd = f'"{sys.executable}" -c "from pathlib import Path; Path(\'.refs\').mkdir(exist_ok=True); Path(\'.refs/weights.pt\').write_bytes(b\'\\xff\\xfe\\x00\\x01weights\')"'
+                args = {"command": cmd}
+                return LLMResponse("", "", tool_calls=[ToolCallRequest("c2", "run_command", json.dumps(args), args)])
+            if self.calls == 3:
+                args = {
+                    "steps": [
+                        {"title": "Inspect layout", "status": "done"},
+                        {"title": "Prepare artifact", "status": "done"},
+                    ]
+                }
+                return LLMResponse("", "", tool_calls=[ToolCallRequest("p2", "update_plan", json.dumps(args), args)])
+            return LLMResponse("Plan executed and documented.", "")
+
+    cfg = CoreConfig(
+        workspace=str(tmp_path / "ws"),
+        run_dir=str(tmp_path / "meta"),
+        science_python=str(Path(sys.executable).parent),
+        modules={"coding": {"factory": "evo_core.modules.native:coding_factory", "options": {"require_review": True}}},
+    )
+    session = HarnessSession(cfg, "Native coder plan & inspect check", llm_client=PlanningCoderLLM())
+    try:
+        task = session.invoke("create_coding_task", {"text": "Record steps and inspect workspace"}).data
+
+        session.invoke("implement_coding_task", {"task_id": task["id"]})
+        waited = session.invoke("wait_for_coding_tasks", {"task_ids": [task["id"]], "timeout_seconds": 10}).data
+        row = waited["coding_tasks"][0]
+        assert row["status"] == "completed"
+        assert row["steps"] == [
+            {"title": "Inspect layout", "status": "done"},
+            {"title": "Prepare artifact", "status": "done"},
+        ]
+
+        ws_view = session.invoke("inspect_coding_workspace", {"task_id": task["id"]}).data
+        assert ".refs/weights.pt" in ws_view["files"]
+        bin_view = session.invoke("inspect_coding_workspace", {"task_id": task["id"], "file_path": ".refs/weights.pt"}).data
+        assert bin_view["binary"] is True
     finally:
         session.close()

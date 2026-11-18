@@ -24,7 +24,7 @@ from evo_core.plugins import (
 )
 from evo_core.plugins.literature import _reconstruct_openalex_abstract
 from evo_core.system import build_system
-from evo_core.system.domain import ExperimentSpec
+from evo_core.system.domain import ExperimentSpec, checks_passed
 from evo_core.system.experiments.docker_worker import DockerExperimentWorker
 from evo_core.system.interaction.qa import CompanionQAAgent
 from evo_core.system.observability.server import ResearchDashboardServer
@@ -224,22 +224,17 @@ def test_parallel_worker_pool_and_experiment_verification_and_invalidation(tmp_p
     assert len(completed) == 2
     fresh_a = system.harness.get(job_a.id)
     fresh_b = system.harness.get(job_b.id)
-    assert fresh_a.validity == "verified"
-    assert fresh_b.validity == "invalid"
+    assert checks_passed(fresh_a) is True
+    assert checks_passed(fresh_b) is False
 
-    # Invalidated run cannot be cited as normal supporting evidence
-    with pytest.raises(ValueError, match="marked invalid"):
-        system.notebook.record(study.id, "observation", "Wrong claim", (fresh_b.id,))
-
-    # Disclosed failure observation succeeds when allow_invalid_ref=True
+    # Agent can directly record observations or limitation descriptions on any completed experiment
     neg = system.notebook.record(
         study.id,
         "observation",
         "Run B failed check",
         (fresh_b.id,),
-        details={"allow_invalid_ref": True},
     )
-    assert neg.id.startswith("note_")
+    assert neg.id.startswith("note-")
 
     # Verify DockerExperimentWorker local fallback when Docker image is absent
     job_c = system.harness.submit(
@@ -289,7 +284,7 @@ def test_literature_policy_triggers_on_consecutive_failures_and_fulltext_cache(t
 
     # Check method phase trigger after observation
     system.notebook.source(study.id, "Followup Paper", "https://example.org/p2", "Another excerpt", "Sec 2")
-    obs = system.notebook.record(study.id, "observation", "Observed bottleneck", (system.queries.snapshot(study.id)["jobs"][0]["id"],), details={"allow_invalid_ref": True})
+    obs = system.notebook.record(study.id, "observation", "Observed bottleneck", (system.queries.snapshot(study.id)["jobs"][0]["id"],))
     system.controller.focus(study.id, "method", "Design fix")
     reasons_method = policy.reasons(system.queries.snapshot(study.id))
     assert any("before finalizing a new method" in r for r in reasons_method)
@@ -328,7 +323,7 @@ def test_literature_policy_triggers_on_consecutive_failures_and_fulltext_cache(t
     assert idx["sample"]["reading_depth"] == "fulltext_read"
 
 
-def test_kernel_delivery_preserves_experiment_validity_without_final_review(tmp_path: Path) -> None:
+def test_kernel_delivery_preserves_experiment_checks_without_final_review(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     meta = tmp_path / "meta"
     (ws / "papers").mkdir(parents=True)
@@ -431,7 +426,7 @@ def test_kernel_delivery_preserves_experiment_validity_without_final_review(tmp_
     db = sqlite3.connect(meta / "system" / "research.sqlite3")
     jobs = [json.loads(row[0]) for row in db.execute("SELECT body FROM jobs")]
     db.close()
-    assert {job["validity"] for job in jobs} == {"invalid", "verified"}
+    assert {checks_passed(job) for job in jobs} == {False, True}
     assert (meta / "live_snapshot.json").is_file()
     assert (meta / "system" / "tracking" / "experiments.jsonl").is_file()
 
@@ -461,7 +456,7 @@ def test_companion_qa_and_dashboard_server_and_live_steering(tmp_path: Path) -> 
         "k1",
     )
     finished = system.worker("w1").run_once(study.id)
-    assert finished is not None and finished.validity == "verified"
+    assert finished is not None and checks_passed(finished) is True
     system.notebook.source(study.id, "Paper A", "https://example.org/a", "Excerpt A", "Sec 1")
     system.notebook.record(study.id, "observation", "Loss reached 0.05", (job.id,))
 
@@ -517,7 +512,7 @@ def test_companion_qa_and_dashboard_server_and_live_steering(tmp_path: Path) -> 
         st_prog, prog_raw = _call("GET", "/api/progress")
         assert st_prog == 200
         prog = json.loads(prog_raw)
-        assert prog["experiments"][0]["validity"] == "verified"
+        assert prog["experiments"][0]["checks_passed"] is True
 
         st_evs, evs_raw = _call("GET", "/api/events?after=0&limit=20")
         assert st_evs == 200

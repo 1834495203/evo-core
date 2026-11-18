@@ -24,7 +24,6 @@ from ..system.storage.artifacts import relative_path
 
 _IGNORE = {".git", ".research_modules", ".bg_processes", ".pytest_tmp", ".test_tmp",
            "__pycache__", ".venv", "venv", "results", "outputs", "figures", "archive_invalid"}
-_SOURCE_SUFFIXES = {".py", ".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".cfg", ".ini", ".csv"}
 HANDOFF = "coder_handoff.json"
 
 
@@ -32,7 +31,7 @@ def _source_file(root, name):
     path = root / relative_path(name)
     if (not path.resolve().is_relative_to(root.resolve()) or path.is_symlink()
             or any(part in _IGNORE or part.startswith(".") for part in Path(name).parts)
-            or name == HANDOFF or path.suffix.lower() not in _SOURCE_SUFFIXES):
+            or name == HANDOFF):
         raise ValueError(f"Not a publishable source file: {name}")
     return path
 

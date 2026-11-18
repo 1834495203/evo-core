@@ -1,7 +1,6 @@
 """A single typed call boundary, shared by native and compatibility tools."""
 import json
 from dataclasses import asdict
-from pathlib import Path
 from .contracts import Result, ObjectRef, validate_payload
 from .host import call_scope
 

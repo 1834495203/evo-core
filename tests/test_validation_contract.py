@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from evo_core.system.bootstrap import build_system
-from evo_core.system.domain import ExperimentSpec
+from evo_core.system.domain import ExperimentSpec, checks_passed
 from evo_core.config import CoreConfig
 from evo_core.harness_server import HarnessSession
 
@@ -25,7 +25,7 @@ def test_pytest_checker_is_executed_and_generates_fresh_checks(tmp_path, checker
     job = system.harness.submit(study.id, 1, spec, "request")
     result = system.worker("worker").run_once(study.id)
     assert result.id == job.id and result.status == "succeeded"
-    assert result.validity == ("verified" if valid else "invalid")
+    assert checks_passed(result) is valid
     check = result.checks[-1]
     assert check["runner"] == "pytest"
     assert check["passed"] is valid
@@ -41,7 +41,7 @@ def test_plain_check_script_still_requires_its_machine_readable_result(tmp_path)
     spec = ExperimentSpec("test", str(source), ("run.py", "check.py"), "run.py", "p", "d", check_entrypoint="check.py")
     system.harness.submit(study.id, 1, spec, "r")
     result = system.worker("w").run_once(study.id)
-    assert result.validity == "invalid"
+    assert checks_passed(result) is False
     assert result.checks[0]["runner"] == "checks_json"
 
 
@@ -71,7 +71,7 @@ def test_approved_subset_receipt_survives_restart_and_unrelated_edits(tmp_path):
         run = {"purpose": "pilot", "entrypoint": "run.py", "protocol": "p", "data_version": "d", "code_submission_id": submission["id"]}
         result = resumed.invoke("submit_experiment", run)
         assert result.status == "completed", result.error
-        assert result.data["validity"] == "verified"
+        assert result.data["checks_passed"] is True
         (ws / "run.py").write_text((ws / "run.py").read_text() + "\n# changed\n")
         changed = resumed.invoke("submit_experiment", run)
         assert changed.status == "failed" and "Code changed" in changed.error.message
@@ -91,3 +91,26 @@ def test_execution_environment_uses_the_worker_python_without_a_probe_experiment
         assert not session.ctx.research_system.queries.snapshot(session.ctx.study_id)["jobs"]
     finally:
         session.close()
+
+
+def test_discover_science_python_upgrades_evoscientist_venv_to_science_env(tmp_path):
+    import sys
+    from evo_core.sandbox import discover_science_python_dir
+
+    script_dir_name = "Scripts" if sys.platform == "win32" else "bin"
+    venv_scripts = tmp_path / "EvoScientist" / ".venv" / script_dir_name
+    sci_scripts = tmp_path / "EvoScientist" / ".runtime" / "science-env" / script_dir_name
+    venv_scripts.mkdir(parents=True)
+    sci_scripts.mkdir(parents=True)
+
+    resolved = discover_science_python_dir(str(venv_scripts))
+    assert resolved == sci_scripts.resolve()
+
+    # Non-EvoScientist explicit directories remain untouched.
+    custom = tmp_path / "custom_env" / script_dir_name
+    custom.mkdir(parents=True)
+    assert discover_science_python_dir(str(custom)) == custom.resolve()
+
+    # Unconfigured discovery in this workspace resolves to science-env with matplotlib.
+    workspace_sci = discover_science_python_dir(None)
+    assert workspace_sci is not None and "science-env" in str(workspace_sci)

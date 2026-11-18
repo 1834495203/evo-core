@@ -9,12 +9,19 @@ from uuid import uuid4
 import hashlib
 import json
 import os
-import re
 
-from .contracts import Identity, Result, ObjectRef, TaskRef
+from .contracts import Identity, ObjectRef
 
 CURRENT_CALL = ContextVar("evo_call", default=None)
 EXPORTING_TRACE = ContextVar("evo_exporting_trace", default=False)
+CALL_INTERRUPTED = ContextVar("evo_call_interrupted", default=None)
+
+
+@contextmanager
+def interrupt_scope(probe):
+    token = CALL_INTERRUPTED.set(probe)
+    try: yield
+    finally: CALL_INTERRUPTED.reset(token)
 
 
 @contextmanager
@@ -81,8 +88,11 @@ class Cancellation:
 
 class CancellationView:
     def __init__(self, token): self.__token = token
-    def requested(self): return self.__token.requested()
-    def check(self): return self.__token.check()
+    def requested(self):
+        probe = CALL_INTERRUPTED.get()
+        return self.__token.requested() or bool(probe and probe())
+    def check(self):
+        if self.requested(): raise InterruptedError("Call cancelled")
 
 
 class Workspace:
@@ -97,14 +107,16 @@ class Workspace:
     def read(self, name):
         identity = CURRENT_CALL.get() or self.__host.identity
         if not self.__host.policy.permits(identity.actor_id, ("workspace.read",)): raise PermissionError("workspace.read")
-        return self.__path(name).read_text(encoding="utf-8")
+        # Frozen manifests hash bytes: universal-newline conversion would make a
+        # replacement Coder silently hash different content on Windows.
+        return self.__path(name).read_bytes().decode("utf-8")
 
     def write(self, name, text):
         identity = CURRENT_CALL.get() or self.__host.identity
         if not self.__host.policy.permits(identity.actor_id, self.__host.write_permissions({"file_path": name})):
             raise PermissionError("Workspace write not granted")
         target = self.__path(name); target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
+        target.write_bytes(text.encode("utf-8"))
         if self.__host.observe_file: self.__host.observe_file(name, text)
 
 
@@ -171,6 +183,7 @@ class Host:
         self.identity = Identity(hashlib.sha256(str(self.root).encode()).hexdigest()[:16], "", "", "main", "")
         self.workspace = Workspace(workspace or self.root, self)
         self.observe_file = None
+        self.capability_guard = None
 
     def identify(self, actor=None):
         parent = CURRENT_CALL.get()

@@ -1,5 +1,11 @@
 # Module contract v1
 
+The six defaults now use native factories. Required business operations, core-owned
+review/testing/authorization, source artifact references, provider-owned scheduling,
+replayable projections and migration steps are specified in
+[Module replacement](MODULE_REPLACEMENT.md). New native modules receive no legacy
+runtime hooks or mutable research context. The original factories remain compatibility adapters.
+
 The runtime supplies identities, permission checks, capability routing, schema validation,
 owner-qualified references, task routing, cancellation, model telemetry and namespaced storage.
 It does not prescribe scientific stages or require a final reviewer.

@@ -42,7 +42,7 @@ def main():
             "tests/test_calibration.py imports src.calibration and checks quantile, intervals, invalid alpha, "
             "empty input and negative q. Add no shell or experiment execution. Use your file editor. "
                 "This is an integration fixture, not a research contribution."))
-            first = call(session, "implement_coding_task", task_id=task["id"])
+            first = call(session, "implement_coding_task", task_id=task["id"], wait=True)
             first_id = first["conversation_id"]
             save = {"phase": "initial_implementation", "task_id": task["id"], "conversation_id": first_id,
                     "files": first["files"], "changes": first["changed_files"]}
@@ -52,7 +52,7 @@ def main():
     # A new runtime/module instance must restore the SDK conversation and actual source.
     session = HarnessSession(cfg, "OpenHands live integration validation")
     try:
-        second = call(session, "implement_coding_task", task_id=task["id"], instruction=(
+        second = call(session, "implement_coding_task", task_id=task["id"], wait=True, instruction=(
             "Continue from existing code without recreating the workspace. Add robust rejection of NaN "
             "and infinity in conformal_quantile and corresponding tests. Add tests proving the alpha=0.5 "
             "result stays 3. Preserve all other files. Finish with a concise list of actual changes."))
@@ -64,7 +64,7 @@ def main():
         receipt = call(session, "test_code_submission", submission_id=submission["id"])
         if not receipt["passed"]:
             (root / "failed-test-feedback.txt").write_text(receipt["output"], encoding="utf-8")
-            repaired = call(session, "implement_coding_task", task_id=task["id"], instruction=(
+            repaired = call(session, "implement_coding_task", task_id=task["id"], wait=True, instruction=(
                 "The Harness tested the frozen source and found this failure:\n" + receipt["output"] +
                 "\nFix the actual cause in this same workspace. Preserve the documented order-statistic "
                 "formula ceil((n+1)*(1-alpha)), clipped to [1,n]. With scores=[10,20,30], alpha=0.99 "
@@ -81,7 +81,7 @@ def main():
              notes="Integration fixture: restored multi-file implementation and tested numeric edge cases.")
         result = call(session, "submit_experiment", code_submission_id=submission["id"],
                       purpose=run["purpose"], entrypoint=run["entrypoint"], protocol=run["protocol"], data_version=run["data_version"])
-        if result["status"] != "succeeded" or result["validity"] != "verified":
+        if result["status"] != "succeeded" or result.get("checks_passed") is not True:
             raise RuntimeError(json.dumps(result))
         output = {"backend": "openhands", "conversation_id": first_id, "restored_after_restart": True,
                   "submission_id": submission["id"], "unit_tests": receipt["tests_run"], "experiment": result,
