@@ -155,9 +155,8 @@ def test_tasks_restore_query_cancel_and_unsupported_operations(tmp_path):
     assert fresh.task(ref, "retry").error.code == "operation_unsupported"
 
 
-def test_strict_permissions_without_harness_and_frozen_test_entrypoint(tmp_path):
-    cfg = CoreConfig(workspace=str(tmp_path / "ws"), run_dir=str(tmp_path / "run"),
-                     modules={"coding": {"options": {"require_review": True}}})
+def test_strict_permissions_without_harness(tmp_path):
+    cfg = CoreConfig(workspace=str(tmp_path / "ws"), run_dir=str(tmp_path / "run"), strict_roles=True)
     cfg.plugins.harness.enabled = False
     kernel = ResearchKernel(cfg, plugins=[], llm_client=Model())
     kernel.run("Initialize independent modules")
@@ -166,19 +165,12 @@ def test_strict_permissions_without_harness_and_frozen_test_entrypoint(tmp_path)
     tools = kernel._collect_tools(state, ctx)
     def call(name, args, actor="main"):
         return kernel.execute_tool_with_hooks(state, ctx, tools, name, args, actor=actor, return_result=True)
-    assert call("execute", {"command": "python -c \"print(1)\"", "purpose": "setup"}).error.code == "permission_denied"
-    assert call("write_file", {"file_path": "coder/bypass.py", "content": "x=1"}).error.code == "permission_denied"
-    assert not (Path(cfg.workspace) / "coder/bypass.py").exists()
-    assert call("write_file", {"file_path": "researcher/helper.py", "content": "x=1"}).status == "completed"
-    assert call("write_file", {"file_path": "researcher/bypass.py", "content": "x=1"}, "subagent:coder").error.code == "permission_denied"
+    assert call("execute", {"command": "python -c \"print(1)\"", "purpose": "setup"}).status == "completed"
+    assert call("execute", {"command": "python -c \"print(1)\"", "purpose": "setup"}, "qa").error.code == "permission_denied"
+    assert call("write_file", {"file_path": ".research_modules/bypass.py", "content": "x=1"}).error.code == "permission_denied"
+    assert not (Path(cfg.workspace) / ".research_modules/bypass.py").exists()
+    assert call("write_file", {"file_path": "helper.py", "content": "x=1"}).status == "completed"
     assert call("write_file", {"file_path": "README.md", "content": "Notes"}).status == "completed"
-    assert call("write_file", {"file_path": "test_small.py", "content": "def test_ok():\n    assert 2 + 2 == 4\n"}, "subagent:coder").status == "completed"
-    task = call("create_coding_task", {"text": "Write test", "name": "small-test"}).data
-    submission = call("submit_code", {"task_id": "small-test", "files": ["test_small.py"], "name": "small-sub",
-        "run": {"purpose": "pilot", "entrypoint": "test_small.py", "protocol": "p", "data_version": "d"}}, "subagent:coder").data
-    assert call("test_code_submission", {"submission_id": "small-sub"}).data["passed"]
-    assert call("review_code_submission", {"submission_id": "small-sub", "approved": True, "notes": "self review"}, "subagent:coder").status == "completed"
-    assert state.metadata["tests_executed"] == 1
 
 
 def broken_tracer(ctx, registry, options):
@@ -269,26 +261,17 @@ def test_provider_exception_is_not_retried_by_signature_compatibility():
     assert calls == [1]
 
 
-def test_delegated_sdk_runs_as_coder_and_cannot_promote_itself(tmp_path):
+def test_delegated_module_cannot_elevate_role_to_host(tmp_path):
     r = registry(tmp_path); configure_host(r.host, CoreConfig(strict_roles=True))
-    actors = []
-    @native_factory(Manifest("sdk.coder", provides=(Capability("sdk.coder"),)))
+    @native_factory(Manifest("sdk.helper", provides=(Capability("sdk.helper"),)))
     def factory(ctx):
         def handler(call, args):
-            actors.append(call.identity.actor_id)
-            ctx.workspace.write("src/created.py", "x=1")
-            assert r.host.policy.permits(call.identity.actor_id, ("code.approve",))
-            assert not r.host.policy.permits(call.identity.actor_id, ("experiment.submit",))
             return Result(data={})
         return Module(factory.manifest, (
-            Export("sdk.coder", "implement", handler, OBJECT, OBJECT, ("code.request",), execution_role="coder"),
-            Export("sdk.coder", "elevate", handler, OBJECT, OBJECT, ("code.request",), execution_role="host"),
+            Export("sdk.helper", "elevate", handler, OBJECT, OBJECT, ("workspace.read",), execution_role="host"),
         ))
     r.register("sdk", factory, contract="native")
-    assert r.invoke("sdk.coder", "implement", {}, actor="main").status == "completed"
-    assert actors == ["coder"]
-    assert (tmp_path / "src/created.py").is_file()
-    assert r.invoke("sdk.coder", "elevate", {}, actor="main").error.code == "delegation_denied"
+    assert r.invoke("sdk.helper", "elevate", {}, actor="main").error.code == "delegation_denied"
 
 
 def test_sdk_usage_report_and_owner_qualified_note_projection(tmp_path):

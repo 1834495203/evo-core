@@ -59,7 +59,7 @@ def module_tools(ctx):
                 }.items() if v
             }
             existing = None
-            if ctx.config.researcher_tools == "single" and not (notes or tags or name):
+            if not (notes or tags or name):
                 matches = _call_supported(lib.library, query=url, limit=8)
                 existing = next((p for p in matches if p.get("details", {}).get("url") == url), None)
             if existing:
@@ -110,8 +110,7 @@ def module_tools(ctx):
 
         def read_library_paper(paper_id, offset=0, limit=16000, focus_query=""):
             out = _call_supported(lib.read, paper_id=paper_id, offset=offset, limit=limit, focus_query=focus_query)
-            single = ctx.config.researcher_tools == "single"
-            if ctx.research_system is not None and ctx.study_id and (single or int(offset or 0) == 0):
+            if ctx.research_system is not None and ctx.study_id:
                 try:
                     card = lib.get(paper_id=paper_id) if hasattr(lib, "get") else {}
                     details = card.get("details") or {}
@@ -124,9 +123,9 @@ def module_tools(ctx):
                         module_ref = {"owner": registry.provider("literature.library"), "kind": "paper",
                                       "id": card.get("id") or out.get("paper_id") or paper_id}
                         read_span = None
-                        if single and focus_query.strip():
+                        if focus_query.strip():
                             read_span = {"focus_query": focus_query.strip(), "excerpt_chars": len(text)}
-                        elif single:
+                        else:
                             start = max(0, offset)
                             read_span = {"start": start, "end": start + len(text)}
                         if read_span is not None and isinstance(out.get("total_chars"), int):
@@ -141,7 +140,7 @@ def module_tools(ctx):
                             module_ref=module_ref, read_span=read_span,
                         )
                         out["locator"] = locator
-                        if single and not warning:
+                        if not warning:
                             from ..system.domain import digest
                             content_hash = digest(text.encode("utf-8"))
                             snapshot = ctx.research_system.queries.snapshot(ctx.study_id)
@@ -213,181 +212,6 @@ def module_tools(ctx):
                {"query": string, "kind": string})
         expose("read_long_term_note", "Read the full content and revision details of a long-term note by name or short ID.", notes.get,
                {"record_id": string}, ["record_id"])
-
-    if registry.has_capability("code.implementation"):
-        from ..application.coding import coding_service
-        coding = coding_service(registry, ctx.workspace)
-        def create_coding_task(text, name="", base_experiment=""):
-            return coding.task(text=text, name=name, base_experiment=base_experiment, ctx=ctx)
-
-        expose(
-            "create_coding_task",
-            "Create a focused coding_task for Coder in its isolated coder/ workspace (all file types supported). "
-            "Give the task a concise human `name` (e.g. 'sift-baseline') so all follow-up tools can reference it by name; "
-            "optionally pass `base_experiment` (experiment name or short ID) to branch from a past experiment.",
-            create_coding_task,
-            {"text": string, "name": string, "base_experiment": string},
-            ["text"],
-        )
-
-        def implement_coding_task(task_id, instruction="", wait=False):
-            if not hasattr(coding, "implement"):
-                raise ValueError("Configured coding module does not support implement()")
-            return coding.implement(task_id, instruction, wait=bool(wait), ctx=ctx)
-
-        expose(
-            "implement_coding_task",
-            "Dispatch a coding_task to the background FIFO queue (defaults to wait=false so you can keep working). Use poll_coding_tasks to view Coder's step plan and progress, or wait_for_coding_tasks to sleep until completion triggers your next step.",
-            implement_coding_task,
-            {"task_id": string, "instruction": string, "wait": {"type": "boolean"}},
-            ["task_id"],
-        )
-
-        def poll_coding_tasks(task_ids=None, wait_seconds=5):
-            return coding.poll(task_ids=task_ids, wait_seconds=wait_seconds, study_id=ctx.study_id or None)
-
-        expose(
-            "poll_coding_tasks",
-            "Inspect status, Coder's high-level step plan, and recent live activity for Coder queue tasks in this study.",
-            poll_coding_tasks,
-            {"task_ids": strings, "wait_seconds": {"type": "number"}},
-        )
-
-        def read_coding_events(task_ids=None, after_cursor=0, limit=10):
-            return coding.events(task_ids, after_cursor, limit, study_id=ctx.study_id or None)
-
-        expose("read_coding_events",
-               "Read Coder's ordered public activity since a cursor: complete tool-call references, result previews, errors, "
-               "terminal output and file growth. Follow next_cursor until has_more=false; use read_coding_event for full details.",
-               read_coding_events, {"task_ids": strings, "after_cursor": {"type": "integer", "minimum": 0},
-                                    "limit": {"type": "integer", "minimum": 1, "maximum": 100}})
-
-        def read_coding_event(event_id, offset=0, max_chars=8000):
-            return coding.event_detail(event_id, offset, max_chars, study_id=ctx.study_id or None)
-
-        expose("read_coding_event", "Read full public Coder event details, including exact tool arguments and results. "
-               "Continue at next_offset to read large events without losing their contents.", read_coding_event,
-               {"event_id": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0},
-                "max_chars": {"type": "integer", "minimum": 1, "maximum": 24000}}, ["event_id"])
-
-        def wait_for_coding_tasks(task_ids=None, timeout_seconds=1800, wake_on="any", after_cursor=None, min_progress_seconds=30):
-            return coding.wait(
-                task_ids=task_ids,
-                timeout_seconds=timeout_seconds,
-                wake_on=wake_on,
-                study_id=ctx.study_id or None,
-                ctx=ctx,
-                after_cursor=after_cursor,
-                min_progress_seconds=min_progress_seconds,
-            )
-
-        expose(
-            "wait_for_coding_tasks",
-            "Supervise Coder with wake_on='progress' (results, errors, output or file growth) or 'activity' (also tool calls). "
-            "Pass the last read after_cursor; min_progress_seconds batches updates to avoid busy polling, errors wake immediately. "
-            "Legacy 'any'/'all' wait only for completion. Returns events, progress, wake_reason and budget interruption.",
-            wait_for_coding_tasks,
-            {
-                "task_ids": strings,
-                "timeout_seconds": {"type": "number", "minimum": 1, "maximum": 3600},
-                "wake_on": {"type": "string", "enum": ["any", "all", "progress", "activity"]},
-                "after_cursor": {"type": ["integer", "null"], "minimum": 0},
-                "min_progress_seconds": {"type": "number", "minimum": 0, "maximum": 3600},
-            },
-        )
-
-        def cancel_coding_task(task_id):
-            return coding.cancel(task_id)
-
-        expose(
-            "cancel_coding_task",
-            "Cancel a queued or running Coder task by coding_run_id or task_id.",
-            cancel_coding_task,
-            {"task_id": string},
-            ["task_id"],
-        )
-
-        def submit_code(task_id, files, run, name="", test_paths=None):
-            from ..runtime.host import CURRENT_CALL
-            # Normalize defaults with the same contract used by the experiment service.
-            clean_files = [str(f).strip().lstrip("/").replace("\\", "/") for f in files if str(f).strip()]
-            raw_run = dict(run or {})
-            for key in ("entrypoint", "check_entrypoint", "metrics_path"):
-                if raw_run.get(key):
-                    raw_run[key] = str(raw_run[key]).strip().lstrip("/").replace("\\", "/")
-            if "timeout_seconds" not in raw_run:
-                raw_run["timeout_seconds"] = ctx.config.plugins.harness.experiment_timeout_seconds
-            if raw_run.get("input_jobs") is not None:
-                raw_run["input_jobs"] = tuple(str(x).strip() for x in raw_run["input_jobs"] if str(x).strip())
-            spec = ExperimentSpec(source_dir=str(ctx.workspace), files=tuple(clean_files), **raw_run)
-            canonical = asdict(spec)
-            canonical.pop("source_dir")
-            canonical.pop("files")
-            current = CURRENT_CALL.get(None)
-            actor = current.actor_id if current is not None else getattr(ctx, "actor", "main")
-            return _call_supported(
-                coding.submit,
-                task_id=task_id,
-                source_dir=str(ctx.workspace),
-                files=clean_files,
-                run=canonical,
-                actor=actor,
-                test_paths=test_paths,
-                name=name,
-            )
-
-        expose("submit_code", "Freeze implementation and run specification with a short name for review/experiment use.", submit_code,
-               {"task_id": string, "files": strings, "run": {"type": "object"}, "name": string, "test_paths": strings}, ["task_id", "files", "run"])
-
-        def review_code_submission(submission_id, approved, notes):
-            from ..runtime.host import CURRENT_CALL
-            current = CURRENT_CALL.get(None)
-            actor = current.actor_id if current is not None else getattr(ctx, "actor", "main")
-            return _call_supported(
-                coding.review,
-                submission_id=submission_id,
-                approved=approved,
-                notes=notes,
-                actor=actor,
-            )
-
-        expose("review_code_submission", "Approve or reject a frozen code submission (referenced by name or short ID); available for Coder self-review and Researcher confirmation.", review_code_submission,
-               {"submission_id": string, "approved": {"type": "boolean"}, "notes": string}, ["submission_id", "approved", "notes"])
-        expose("inspect_code_submission", "Read submitted version metadata or a frozen file by submission name or short ID.", coding.inspect,
-               {"submission_id": string, "file_path": string}, ["submission_id"])
-        if registry.is_native_capability("code.implementation") and registry.supports("code.implementation", "prepare"):
-            def prepare_coding_submission(task_id, run, name="", test_paths=None, data_paths=None):
-                kwargs = {"task_id": task_id, "run": run}
-                if test_paths is not None:
-                    kwargs["test_paths"] = test_paths
-                if data_paths is not None:
-                    kwargs["data_paths"] = data_paths
-                if name:
-                    kwargs["name"] = name
-                return coding.prepare(**kwargs)
-
-            expose("prepare_coding_submission", "Freeze Coder workspace files and exact run contract with a short name for review and experiment execution (large/data files auto-mount via checksummed datasets).",
-                   prepare_coding_submission, {"task_id": string, "run": {"type": "object"}, "name": string, "test_paths": strings, "data_paths": strings}, ["task_id", "run"])
-        if registry.is_native_capability("code.implementation") and registry.supports("code.implementation", "changes"):
-            expose("inspect_coding_workspace", "Inspect any files (all extensions, including .refs/ and data artifacts) or changes in a coding task workspace.", coding.changes,
-                   {"task_id": string, "file_path": string}, ["task_id"])
-        if hasattr(coding, "test_submission"):
-            def test_code_submission(submission_id, timeout=60, test_paths=None):
-                from ..plugins.harness import _resolve_science_python
-                result = _call_supported(coding.test_submission, submission_id=submission_id, timeout=timeout,
-                                         python_executable=_resolve_science_python(ctx), test_paths=test_paths)
-                if result.get("passed") and ctx.state is not None:
-                    from ..plugins.sanity_gate import python_manifest
-                    current = python_manifest(ctx.workspace)
-                    tested = {k: v for k, v in result["manifest"].items() if k.endswith(".py")}
-                    if current == tested:
-                        ctx.state.metadata["tested_python_manifest"] = current
-                        ctx.state.metadata["modified_py_since_test"] = []
-                    ctx.state.metadata["tests_executed"] = int(ctx.state.metadata.get("tests_executed", 0)) + 1
-                    ctx.state.metadata.setdefault("validated_submissions", {})[submission_id] = result["manifest"]
-                return result
-            expose("test_code_submission", "Run pytest on a frozen Coder submission; no raw shell and no formal measurements.", test_code_submission,
-                   {"submission_id": string, "timeout": {"type": "integer", "minimum": 1, "maximum": 300}, "test_paths": strings}, ["submission_id"])
 
     if registry.has_capability("experiment.execution"):
         exps = (ctx.research_system.harness if ctx.research_system is not None

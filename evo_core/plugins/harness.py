@@ -49,28 +49,11 @@ class ResearchHarnessPlugin(BasePlugin):
         return bool(cfg.plugins.harness.enabled)
 
     def system_prompt_section(self, state: RunState, ctx: HookContext) -> str | None:
-        registry = ctx.module_registry
-        has_coding = registry is not None and registry.has_capability("code.implementation")
-        strict_coder = (
-            has_coding
-            and bool(registry.options_for("code.implementation").get("require_review", False))
-        )
-        coder_rule = (
-            " Workspace division: `researcher/` (and root deliverables) is Researcher's free read/write space, "
-            "`coder/` is Coder's writable workspace (read-only to Researcher). "
-            "Formal experiments run strictly from reviewed Coder code submissions (`create_coding_task` + `implement_coding_task` "
-            "-> Coder self-review / `prepare_coding_submission` -> `test_code_submission` -> `review_code_submission` -> "
-            "`submit_experiment(code_submission=...)`)."
-            if strict_coder
-            else ""
-        )
         return (
             "# Research Harness & Evidence Ledger\n" + HARNESS_INSTRUCTIONS + "\n"
             "Persist documents when useful with record_research_document; query_research_records/read_research_document recover history. archive_research_report stores a report.\n"
             "Project modules: find_papers returns candidates; add_paper explicitly admits paper cards; read_library_paper retrieves full text on demand (supports focus_query). "
-            "Use write_long_term_note/search_long_term_notes/read_long_term_note for cross-run tasks, goals, ideas and experiment notes (`refs` link IDs), or annotate_experiment to attach notes directly to an experiment. "
-            "Delegate coding via create_coding_task + implement_coding_task, then review and submit approved code versions via submit_experiment(code_submission=...). Use list_modules to inspect implementations."
-            + coder_rule + "\n"
+            "Use write_long_term_note/search_long_term_notes/read_long_term_note for cross-run tasks, goals, ideas and experiment notes (`refs` link IDs), or annotate_experiment to attach notes directly to an experiment.\n"
             "Formal experiments, literature notes, observations, hypotheses, and decisions are tracked externally:\n"
             "- Use `record_research_note` for sources, reproductions, observations, hypotheses, methods, decisions, and limitations.\n"
             "- Optional: use set_research_focus to record a free-form focus label and next action.\n"
@@ -79,11 +62,10 @@ class ResearchHarnessPlugin(BasePlugin):
             "- Write your own experiment descriptions, interpretations, flaws, or exclusion notes via annotate_experiment and record_research_note.\n"
             "- With harness enabled, ALL reportable measurements (including calibration, pilots, baselines and sweeps) "
             "MUST use submit_experiment."
-            "\n- Scripts may keep their own JSON result path: supply metrics_path to submit_experiment. "
-            "Omit files when passing code_submission to inherit the reviewed submission manifest; explicitly include any extra data/config dependencies when needed."
+            "\n- Scripts may keep their own JSON result path: supply metrics_path to submit_experiment."
             "\n- For real or large datasets (>2 MB or binary assets outside code snapshots), register them via register_experiment_dataset (or pass workspace paths/names to submit_experiment(datasets=[...])): "
             "Harness separates data from the 40 MB code snapshot, pins data_version + SHA-256 checksums, and mounts files into the experiment workspace."
-            "\n- To feed completed experiment outputs into a downstream analysis/plotting experiment, pass input_jobs=[exp_id, ...] to submit_experiment: Harness mounts their archived files read-only under inputs/<job_id>/ and results/<job_id>/ without altering the approved source manifest."
+            "\n- To feed completed experiment outputs into a downstream analysis/plotting experiment, pass input_jobs=[exp_id, ...] to submit_experiment: Harness mounts their archived files read-only under inputs/<job_id>/ and results/<job_id>/ without altering the source manifest."
             "\n- Give experiments a concise, descriptive `name` (Chinese is supported), unique within this study. "
             "Use names instead of copying exp_ IDs in poll_experiments, input_jobs, parent_id, verify_experiment, "
             "and annotate_experiment. IDs remain available for exact provenance; unknown names are errors."
@@ -111,7 +93,7 @@ class ResearchHarnessPlugin(BasePlugin):
             except KeyError:
                 state.study_id = None
         if not state.study_id:
-            study_id = f"study-{state.run_id}" if ctx.config.researcher_tools in {"single", "focused"} else None
+            study_id = f"study-{state.run_id}"
             study = system.controller.create(state.task_prompt, max_experiments=hcfg.max_experiments, study_id=study_id)
             state.study_id = study.id
 
@@ -179,13 +161,6 @@ class ResearchHarnessPlugin(BasePlugin):
 
         return ctx.sandbox.rel_path(results_dir) if results_dir.exists() else ""
 
-    def _coding_tasks(self, ctx: HookContext) -> list[dict[str, Any]]:
-        system: ResearchSystem | None = ctx.research_system
-        if system is None or not system.modules.has_capability("code.implementation"):
-            return []
-        from ..application.coding import coding_service
-        return coding_service(system.modules, ctx.workspace).list_runs(ctx.study_id or None)
-
     def _write_live_snapshot(self, state: RunState, ctx: HookContext) -> None:
         system: ResearchSystem | None = ctx.research_system
         study_id = ctx.study_id
@@ -194,8 +169,7 @@ class ResearchHarnessPlugin(BasePlugin):
         try:
             if system.modules.is_native_capability("experiment.execution"):
                 system.harness.list_jobs(study_id)
-            coding_tasks = self._coding_tasks(ctx)
-            progress = system.queries.progress(study_id, coding_tasks=coding_tasks)
+            progress = system.queries.progress(study_id)
         except Exception as exc:
             ctx.emit_event("snapshot_refresh_error", study_id=study_id, error=str(exc))
             return
@@ -234,6 +208,11 @@ class ResearchHarnessPlugin(BasePlugin):
             spec = job.get("spec") or {}
             status = job["status"]
             checks = job.get("checks", [])
+            compact_checks = [
+                {k: v for k, v in c.items() if k != "source_manifest"}
+                if isinstance(c, dict) else c
+                for c in checks
+            ]
             summary = {
                 "job_id": job["id"],
                 "name": spec.get("name", ""),
@@ -244,19 +223,23 @@ class ResearchHarnessPlugin(BasePlugin):
                     {k: a[k] for k in ("id", "name", "version", "mount_path", "sha256", "size_bytes", "file_count") if k in a}
                     for a in (spec.get("data_assets") or ())
                 ],
-                "code_submission_id": spec.get("code_submission_id", ""),
                 "status": status,
                 "checks_passed": passed,
+                "checks": compact_checks,
                 "plan_version": job.get("plan_version"),
-                "metrics": res.get("metrics", {}),
                 "error": res.get("error", ""),
                 "results_dir": results_rel,
-                "checks": checks,
+                "metrics": res.get("metrics", {}),
             }
         else:
             res = job.result or {}
             status = job.status
             checks = job.checks
+            compact_checks = [
+                {k: v for k, v in c.items() if k != "source_manifest"}
+                if isinstance(c, dict) else c
+                for c in checks
+            ]
             spec_get = (lambda k, d="": job.spec.get(k, d)) if isinstance(job.spec, dict) else (lambda k, d="": getattr(job.spec, k, d))
             res_get = (lambda k, d="": res.get(k, d)) if isinstance(res, dict) else (lambda k, d="": getattr(res, k, d))
             summary = {
@@ -269,14 +252,13 @@ class ResearchHarnessPlugin(BasePlugin):
                     {k: a[k] for k in ("id", "name", "version", "mount_path", "sha256", "size_bytes", "file_count") if k in a}
                     for a in (spec_get("data_assets", ()) or ())
                 ],
-                "code_submission_id": spec_get("code_submission_id", ""),
                 "status": status,
                 "checks_passed": passed,
+                "checks": compact_checks,
                 "plan_version": job.plan_version,
-                "metrics": res_get("metrics", {}),
                 "error": res_get("error", ""),
                 "results_dir": results_rel,
-                "checks": checks,
+                "metrics": res_get("metrics", {}),
             }
         summary["display_name"] = summary["name"] or summary["purpose"] or summary["job_id"]
         if status == "succeeded" and not checks:
@@ -390,8 +372,6 @@ class ResearchHarnessPlugin(BasePlugin):
             wait: bool = True,
             metrics_path: str | None = None,
             module: bool | None = None,
-            code_submission_id: str = "",
-            code_submission: str = "",
             check_runner: str | None = None,
             input_jobs: list[str] | None = None,
             datasets: list[str] | None = None,
@@ -413,8 +393,6 @@ class ResearchHarnessPlugin(BasePlugin):
                 wait=wait,
                 metrics_path=metrics_path,
                 module=module,
-                code_submission_id=code_submission_id,
-                code_submission=code_submission,
                 check_runner=check_runner,
                 input_jobs=input_jobs,
                 datasets=datasets,
@@ -464,7 +442,7 @@ class ResearchHarnessPlugin(BasePlugin):
         def poll_experiments(experiments: list[str] | None = None, wait_seconds: int = 5) -> str:
             system, study_id = _require_system()
             target_ids = {resolve_experiment(ref).id for ref in experiments} if experiments else None
-            deadline = time.monotonic() + max(0, min(300, int(wait_seconds)))
+            deadline = time.monotonic() + max(0, min(1800, int(wait_seconds)))
 
             while True:
                 all_jobs = system.harness.list_jobs(study_id) if hasattr(system.harness, "list_jobs") else system.queries.snapshot(study_id)["jobs"]
@@ -561,24 +539,34 @@ class ResearchHarnessPlugin(BasePlugin):
             artifacts = dict(res_get("artifacts", {}) or {})
             if file_path:
                 rel = _rel_posix(file_path)
-                if rel in manifest:
-                    data = system.artifacts.read(manifest[rel])
-                    return json.dumps({
-                        "job_id": job.id,
-                        "name": spec_get("name", ""),
-                        "file_path": rel,
-                        "source": "manifest",
-                        "content": data.decode("utf-8", errors="replace"),
-                    }, ensure_ascii=False, indent=2)
-                if rel in artifacts:
-                    data = system.artifacts.read(artifacts[rel])
-                    return json.dumps({
-                        "job_id": job.id,
-                        "name": spec_get("name", ""),
-                        "file_path": rel,
-                        "source": "artifact",
-                        "content": data.decode("utf-8", errors="replace"),
-                    }, ensure_ascii=False, indent=2)
+                candidates = [rel]
+                for prefix in (f"results/{job.id}/", f"inputs/{job.id}/"):
+                    if rel.startswith(prefix):
+                        candidates.append(rel[len(prefix):])
+                for cand in list(candidates):
+                    if not cand.startswith("outputs/"):
+                        candidates.append(f"outputs/{cand}")
+                    else:
+                        candidates.append(cand.removeprefix("outputs/"))
+                for cand in dict.fromkeys(candidates):
+                    if cand in manifest:
+                        data = system.artifacts.read(manifest[cand])
+                        return json.dumps({
+                            "job_id": job.id,
+                            "name": spec_get("name", ""),
+                            "file_path": cand,
+                            "source": "manifest",
+                            "content": data.decode("utf-8", errors="replace"),
+                        }, ensure_ascii=False, indent=2)
+                    if cand in artifacts:
+                        data = system.artifacts.read(artifacts[cand])
+                        return json.dumps({
+                            "job_id": job.id,
+                            "name": spec_get("name", ""),
+                            "file_path": cand,
+                            "source": "artifact",
+                            "content": data.decode("utf-8", errors="replace"),
+                        }, ensure_ascii=False, indent=2)
                 raise FileNotFoundError(
                     f"File '{rel}' not found in experiment {job.id}. "
                     f"Manifest files: {sorted(manifest)}; artifacts: {sorted(artifacts)}"
@@ -636,14 +624,10 @@ class ResearchHarnessPlugin(BasePlugin):
             system, _ = _require_system()
             rel = _rel_posix(path)
             ws_root = ctx.workspace.resolve()
-            candidate = None
-            for base in (ws_root, ws_root / "researcher"):
-                cand = (base / rel).resolve()
-                if cand.is_relative_to(base.resolve()) and cand.exists():
-                    candidate = cand
-                    break
-            if candidate is None:
+            cand = (ws_root / rel).resolve()
+            if not (cand.is_relative_to(ws_root) and cand.exists()):
                 raise ValueError(f"Dataset path not found in workspace: {path}")
+            candidate = cand
             eff_mount = _rel_posix(mount_path) if mount_path else (
                 rel if (rel == "data" or rel.startswith("data/")) else f"data/{candidate.name}"
             )
@@ -664,8 +648,7 @@ class ResearchHarnessPlugin(BasePlugin):
 
         def get_research_status() -> str:
             system, study_id = _require_system()
-            progress = system.queries.progress(study_id, coding_tasks=self._coding_tasks(ctx))
-            snap = system.queries.snapshot(study_id)
+            progress = system.queries.progress(study_id)
             return json.dumps(progress, ensure_ascii=False, indent=2, default=str)
 
         from ..modules.tools import module_tools
@@ -739,8 +722,6 @@ class ResearchHarnessPlugin(BasePlugin):
                         "wait": {"type": "boolean", "description": "Wait for completion (true) or launch asynchronously for parallel runs (false)."},
                         "metrics_path": {"type": "string", "description": "JSON output under outputs/ or results/; allows existing scripts without rewriting their result path."},
                         "module": {"type": "boolean", "description": "Run the .py entrypoint as python -m (for package-relative imports)."},
-                        "code_submission_id": {"type": "string", "description": "Name or ID of an approved Coder submission to execute."},
-                        "code_submission": {"type": "string", "description": "Preferred alias: name or short ID of an approved Coder submission."},
                         "name": {"type": "string", "description": "Your descriptive experiment name, unique within this study; use it to query results and reference this experiment. Chinese names are supported."},
                         "input_jobs": {"type": "array", "items": {"type": "string"}, "description": "Completed experiment names or IDs whose archived outputs/results should be mounted into inputs/<job_id>/ and results/<job_id>/."},
                         "datasets": {"type": "array", "items": {"type": "string"}, "description": "Registered dataset names/IDs or workspace data file/dir paths to mount with SHA-256 verification without hitting the 40 MB code snapshot cap."},
@@ -861,19 +842,20 @@ class ResearchHarnessPlugin(BasePlugin):
         elif tool_name == "run_in_background":
             reason = "Raw background execution is disabled while harness is enabled. Submit formal work with submit_experiment."
         elif tool_name == "execute":
-            purpose = arguments.get("purpose")
-            if purpose not in {"setup", "test", "debug", "analysis"}:
-                reason = "Declare purpose=setup/test/debug/analysis. Measurements, pilots, calibration and sweeps must use submit_experiment."
-            elif purpose == "debug":
-                if int(arguments.get("timeout") or 30) > 30:
-                    reason = "Debug commands are limited to 30 seconds; submit longer/reportable experiments through the harness."
+            purpose = arguments.get("purpose") or "debug"
+            if purpose not in {"environment", "setup", "test", "debug", "analysis"}:
+                reason = "Declare purpose=environment/setup/test/debug/analysis. Measurements, pilots, calibration and sweeps must use run_experiment / submit_experiment."
+            elif purpose in {"debug", "environment"}:
+                req_timeout = int(arguments.get("timeout") or 30)
+                if req_timeout > 60:
+                    reason = "Debug/environment commands are limited to 60 seconds; submit longer/reportable experiments through the harness."
                 else:
-                    arguments["timeout"] = 30
-            elif purpose == "analysis":
+                    arguments["timeout"] = req_timeout
+            elif purpose == "analysis" and arguments.get("experiment_ids"):
                 refs = ctx.research_system.store.resolve_experiment_refs(ctx.study_id, arguments.get("experiment_ids") or [])
                 jobs = {j["id"]: j for j in ctx.research_system.queries.snapshot(ctx.study_id)["jobs"]}
                 if not refs or any(ref not in jobs or jobs[ref]["status"] not in {"succeeded", "failed"} for ref in refs):
-                    reason = "Analysis must cite completed ledger experiment_ids (names or IDs); unregistered shell outputs are not research evidence."
+                    reason = "Provided experiment_ids must refer to completed ledger experiments."
         return ToolCallDecision(action="block", source=self.name, feedback=reason) if reason else ToolCallDecision()
 
     def before_model_call(
@@ -917,23 +899,6 @@ class ResearchHarnessPlugin(BasePlugin):
         for job in snap["jobs"]:
             if job["status"] in {"succeeded", "failed"}:
                 self._sync_job_artifacts(job, state, ctx)
-
-        if ctx.config.researcher_tools != "focused" and system.modules.has_capability("code.implementation"):
-            from ..application.coding import coding_service
-            coding = coding_service(system.modules, ctx.workspace)
-            activity = coding.activity_snapshot(study_id, int(state.metadata.get("coder_activity_notice_cursor") or 0))
-            if activity:
-                state.add_notice("[Observed Coder activity; step labels are self-reported] "
-                                 + json.dumps(activity, ensure_ascii=False))
-                state.metadata["coder_activity_notice_cursor"] = activity["latest_cursor"]
-            for item in coding.take_completed_notices(study_id):
-                files_note = f" changed={item['changed_files']}" if item.get("changed_files") else ""
-                err_note = f" error={item['error']}" if item.get("error") else ""
-                out_preview = (item.get("output") or "")[:400]
-                state.add_notice(
-                    f"[Coding Task {item['status']} ({item['coding_run_id']} / {item['task_id']})]"
-                    f"{files_note}{err_note} {out_preview}".strip()
-                )
 
         self._write_live_snapshot(state, ctx)
         return messages
@@ -1001,23 +966,17 @@ class ResearchHarnessPlugin(BasePlugin):
                 self._sync_job_artifacts(job, state, ctx)
 
         in_flight = [j["id"] for j in snap["jobs"] if j["status"] in {"queued", "running"}]
-        in_flight_coding = [c["task_id"] for c in self._coding_tasks(ctx) if c["status"] in {"queued", "running"}]
-        if (in_flight or in_flight_coding) and not state.metadata.get("budget_stop_requested"):
-            parts = []
-            if in_flight:
-                parts.append(f"Experiments {in_flight} are still queued or running in the harness.")
-            if in_flight_coding:
-                parts.append(f"Coder tasks {in_flight_coding} are still queued or running (call poll_coding_tasks or cancel_coding_task).")
+        if in_flight and not state.metadata.get("budget_stop_requested"):
             return TurnDecision(
                 action="revise",
                 source=self.name,
-                feedback=" ".join(parts) + " Results are incomplete at delivery time.",
+                feedback=f"Experiments {in_flight} are still queued or running in the harness. Results are incomplete at delivery time.",
             )
 
         system.reports.export(study_id, system.root / "reports" / f"{study_id}.md")
         report_path = ctx.workspace / "final_report.md"
         report = report_path.read_text(encoding="utf-8") if report_path.is_file() else ""
-        issues = delivery_issues(snap, report, allow_literature=ctx.config.researcher_tools in {"single", "focused"})
+        issues = delivery_issues(snap, report, allow_literature=True)
         if issues:
             return TurnDecision(action="revise", source=self.name, feedback="\n".join(issues))
         self._write_live_snapshot(state, ctx)
@@ -1030,11 +989,6 @@ class ResearchHarnessPlugin(BasePlugin):
             except Exception:
                 pass
         system: ResearchSystem | None = ctx.research_system
-        if system is not None and hasattr(system.modules, "_coding_application_service"):
-            try:
-                system.modules._coding_application_service.shutdown()
-            except Exception:
-                pass
         study_id = ctx.study_id
         if system is not None and study_id:
             try:

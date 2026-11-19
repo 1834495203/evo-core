@@ -10,7 +10,6 @@ from ..runtime.contracts import Capability, Manifest, Export, Result
 PORTS = {
     "literature": ("literature.library", ("search", "add", "library", "read", "annotate")),
     "notebook": ("notes.store", ("put", "get", "search")),
-    "coding": ("code.implementation", ("task", "submit", "review", "authorize", "inspect")),
     "experiments": ("experiment.execution", ("submit", "get", "worker", "worker_pool")),
     "context": ("conversation.context", ("load", "save")),
     "tracing": ("observability.trace", ("log_span", "log_job")),
@@ -33,7 +32,7 @@ def plain(value):
 
 def local_manifest(name, factory):
     cap = PORTS.get(name, (f"extension.{name}", ()))[0]
-    kinds = {"literature": ("paper",), "notebook": ("note",), "coding": ("code_submission", "coding_task"),
+    kinds = {"literature": ("paper",), "notebook": ("note",),
              "experiments": ("experiment",)}.get(name, ())
     return Manifest(f"local.{name}", provides=(Capability(cap),), reference_kinds=kinds,
                     task_operations=("get", "result") if name == "experiments" else ())
@@ -52,7 +51,6 @@ def local_task(instance, ref, operation):
 def local_reference(name, instance, ref):
     if name == "literature": return Result(data=instance.get(ref.id))
     if name == "notebook": return Result(data=instance.get(ref.id))
-    if name == "coding": return Result(data=instance.inspect(ref.id) if ref.kind == "code_submission" else instance.task_record(ref.id))
     if name == "experiments": return Result(data=plain(instance.get(ref.id)))
     return Result.failure("reference_unsupported", ref.kind)
 
@@ -69,7 +67,6 @@ def local_exports(name, instance):
     operations = {
         "literature": ("search", "add", "library", "read", "annotate"),
         "notebook": ("put", "get", "search", "index"),
-        "coding": ("task", "inspect", "review"),
         "experiments": ("get", "list_jobs"),
         "context": ("load", "save", "offload_tool_output"),
         "tracing": ("log_span", "log_job", "query"),
@@ -81,17 +78,13 @@ def local_exports(name, instance):
         properties = {p: {} for p, v in parameters.items()
                       if v.kind not in {v.VAR_POSITIONAL, v.VAR_KEYWORD}}
         required = [p for p, v in parameters.items() if v.default is v.empty and p in properties]
-        permission = {"literature": "literature.read", "notebook": "notes.read", "coding": "code.read",
+        permission = {"literature": "literature.read", "notebook": "notes.read",
                       "experiments": "experiment.read", "context": "conversation.manage", "tracing": "trace.write"}[name]
         if operation in {"add", "annotate"}: permission = "literature.write"
         if operation == "put": permission = "notes.write"
-        if operation == "task": permission = "code.request"
-        if operation == "review": permission = "code.approve"
         if name == "tracing" and operation == "query": permission = "trace.read"
-        def handler(ctx, args, fn=fn, name=name, operation=operation):
-            params = dict(args)
-            if name == "coding" and operation == "review": params["actor"] = ctx.identity.actor_id
-            return Result(data=plain(fn(**params)))
+        def handler(ctx, args, fn=fn):
+            return Result(data=plain(fn(**dict(args))))
         yield Export(cap, operation, handler,
                      {"type": "object", "properties": properties, "required": required,
                       "additionalProperties": any(v.kind is v.VAR_KEYWORD for v in parameters.values())}, {}, (permission,))
@@ -101,25 +94,21 @@ def local_exports(name, instance):
 
 def configure_host(host, config):
     from ..runtime.host import Policy
-    strict = config.strict_roles
-    if strict is None:
-        strict = any(bool(spec.get("options", {}).get("require_review", False)) for spec in config.modules.values() if isinstance(spec, dict))
-    researcher = {"workspace.read", "workspace.write", "researcher.write", "code.request", "code.read", "code.approve", "code.test",
+    strict = bool(config.strict_roles) if config.strict_roles is not None else False
+    researcher = {"workspace.read", "workspace.write", "process.execute",
         "notes.read", "notes.write", "literature.read", "literature.write", "experiment.submit", "experiment.read",
         "experiment.verify", "diagnostic.run", "tasks.read", "tasks.cancel", "objects.read", "trace.read", "runtime.plan"}
     grants = {
         "host": {"*"},
         "researcher": researcher if strict else {"*"},
-        "coder": {"workspace.read", "workspace.write", "coder.write", "code.read", "code.edit", "code.submit", "code.approve", "code.test", "process.execute",
-                  "notes.read", "notes.write", "literature.read", "tasks.read", "objects.read", "trace.read", "runtime.plan"},
         "qa": {"workspace.read", "notes.read", "literature.read", "experiment.read", "tasks.read", "objects.read", "trace.read"},
     }
     grants.update(config.role_permissions)
-    aliases = {"main": "researcher", "mcp": "researcher", "subagent:coder": "coder", "subagent:code": "coder", "observer": "qa"}
-    delegations = {"host": ["*"], "researcher": ["coder"]}
+    aliases = {"main": "researcher", "mcp": "researcher", "observer": "qa"}
+    delegations = {"host": ["*"]}
     delegations.update(config.role_delegations)
     host.policy = Policy(grants, strict=strict, aliases=aliases, delegations=delegations)
-    host.solo_researcher = config.researcher_tools == "single"
+    host.solo_researcher = True
     host.provider_defaults = {"workspace": str(Path(config.workspace).resolve()),
         "science_python": config.science_python,
         "experiment_timeout_seconds": config.plugins.harness.experiment_timeout_seconds,
@@ -144,10 +133,6 @@ def file_permissions(arguments):
     parts = [p for p in name.split("/") if p]
     if any(part in {".research_modules", ".runtime", ".evo_run"} for part in parts):
         return ("runtime.admin",)
-    if parts and parts[0] == "coder":
-        return ("coder.write",)
-    if parts and parts[0] == "researcher":
-        return ("researcher.write",)
     return ("workspace.write",)
 
 
@@ -157,12 +142,6 @@ def annotate_tool(tool, registry=None):
         "ls": "workspace.read", "read_file": "workspace.read", "write_file": "workspace.write", "edit_file": "workspace.write",
         "execute": "process.execute", "run_in_background": "process.execute", "stop_process": "process.execute",
         "check_process": "workspace.read", "list_processes": "workspace.read", "write_todos": "runtime.plan", "think": "runtime.plan",
-        "create_coding_task": "code.request", "implement_coding_task": "code.request", "delegate_task": "code.request",
-        "submit_code": "code.submit", "inspect_code_submission": "code.read", "review_code_submission": "code.approve",
-        "test_code_submission": "code.test",
-        "prepare_coding_submission": "code.request", "inspect_coding_workspace": "code.read",
-        "poll_coding_tasks": "code.read", "wait_for_coding_tasks": "code.read", "cancel_coding_task": "code.request",
-        "read_coding_events": "code.read", "read_coding_event": "code.read",
         "find_papers": "literature.read", "list_papers": "literature.read", "read_library_paper": "literature.read",
         "add_paper": "literature.write", "annotate_paper": "literature.write",
         "admit_paper": "literature.write", "list_paper_searches": "literature.read", "read_paper_search": "literature.read",
@@ -180,14 +159,11 @@ def annotate_tool(tool, registry=None):
         tool.permissions = (permissions.get(tool.name, "extension.call"),)
     if tool.name in {"write_file", "edit_file"} and tool.owner == "host":
         tool.permission_resolver = file_permissions
-        # Code editors need code.edit, document writers need workspace.write; don't require both.
         tool.permissions = ()
     references = {
         "add_paper": ("literature.library", "paper"), "annotate_paper": ("literature.library", "paper"),
         "admit_paper": ("literature.library", "paper"),
         "write_long_term_note": ("notes.store", "note"), "read_long_term_note": ("notes.store", "note"),
-        "create_coding_task": ("code.implementation", "coding_task"), "submit_code": ("code.implementation", "code_submission"),
-        "review_code_submission": ("code.implementation", "code_submission"),
         "submit_experiment": ("experiment.execution", "experiment"),
     }
     if registry and not tool.wire_result and tool.name in references:
@@ -209,8 +185,6 @@ def bind_runtime_tools(registry, tools, invoke):
                        "read": "read_library_paper", "annotate": "annotate_paper", "history": "list_paper_searches",
                        "read_search": "read_paper_search", "admit": "admit_paper"},
         "notebook": {"put": "write_long_term_note", "get": "read_long_term_note", "search": "search_long_term_notes"},
-        "coding": {"task": "create_coding_task", "implement": "implement_coding_task", "submit": "submit_code",
-                   "inspect": "inspect_code_submission", "review": "review_code_submission", "test": "test_code_submission"},
         "experiments": {"submit": "submit_experiment", "verify": "verify_experiment",
                         "annotate": "annotate_experiment", "environment": "get_execution_environment"},
     }
@@ -224,7 +198,7 @@ def bind_runtime_tools(registry, tools, invoke):
             def handler(ctx, args, name=name):
                 return invoke(name, dict(args), ctx.identity.actor_id)
             output = {}
-            if name in {"add_paper", "annotate_paper", "write_long_term_note", "read_long_term_note", "create_coding_task", "submit_code", "review_code_submission"}:
+            if name in {"add_paper", "annotate_paper", "write_long_term_note", "read_long_term_note"}:
                 output = record
             elif name in {"find_papers", "list_papers", "search_long_term_notes"}:
                 output = {"type": "array", "items": {"type": "object"}}

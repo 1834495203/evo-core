@@ -342,7 +342,6 @@ def import_factory(path):
 DEFAULTS = {
     "literature": ("literature_factory", ()),
     "notebook": ("notebook_factory", ()),
-    "coding": ("coding_factory", ()),
     "experiments": ("experiments_factory", ()),
     "context": ("context_factory", ()),
     "tracing": ("tracing_factory", ()),
@@ -351,7 +350,7 @@ DEFAULTS = {
 
 def build_modules(root, services, specs=None, *, host=None):
     registry = ModuleRegistry(ModuleContext(Path(root), services, host))
-    entries = {**DEFAULTS, **{name:(None, ()) for name in (specs or {}) if name not in DEFAULTS}}
+    entries = {**DEFAULTS, **{name:(None, ()) for name in (specs or {}) if name not in DEFAULTS and name != "coding"}}
     for name, (default, dependencies) in entries.items():
         spec = dict((specs or {}).get(name, {}))
         if not spec.get("enabled", True):
@@ -375,14 +374,7 @@ def build_modules(root, services, specs=None, *, host=None):
                 missing = [op for op in operations if not registry.supports(capability, op)]
                 if missing:
                     raise ValueError(f"Incomplete capability {capability}: missing operations {missing}")
-        solo = getattr(registry.host, "solo_researcher", False)
-        if solo and registry.has_capability("code.implementation"):
-            raise ValueError("Single-agent mode uses the researcher for implementation; disable the coding provider")
-        registry.host.require_code_review = (registry.host.policy.strict and not solo) or (
-            registry.has_capability("code.implementation") and
-            bool(registry.options_for("code.implementation").get("require_review", False)))
-        if registry.host.require_code_review and registry.is_native_capability("experiment.execution") and not registry.has_capability("code.implementation"):
-            raise ValueError("Reviewed experiment execution requires a code.implementation provider")
+        registry.host.require_code_review = False
     except Exception:
         registry.close()
         raise

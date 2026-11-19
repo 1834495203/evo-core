@@ -470,23 +470,21 @@ class ResearchKernel:
             run_after_hooks=True,
             fallback_tool=fallback,
         )
-        plugin_sections: list[str] = []
         researcher = None
         receipts = None
-        if self.config.researcher_tools in {"single", "focused"} and ctx.study_id and ctx.research_system and self.modules:
-            from .application.researcher import ResearcherTools, RESEARCHER_PROMPT, SINGLE_AGENT_PROMPT
+        if ctx.study_id and ctx.research_system and self.modules:
+            from .application.researcher import ResearcherTools, SINGLE_AGENT_PROMPT
+            from .runtime.checkpoint import ToolReceipts
 
             researcher = ResearcherTools(ctx, self, tool_registry)
-            if researcher.single:
-                from .runtime.checkpoint import ToolReceipts
-
-                receipts = ToolReceipts(self.run_dir, state.run_id, getattr(self.llm, "api_key", None))
+            receipts = ToolReceipts(self.run_dir, state.run_id, getattr(self.llm, "api_key", None))
             model_tools = {t.name: t for t in researcher.tools()}
             ctx.tool_specs = {**tool_registry, **model_tools}
-            system_prompt = SINGLE_AGENT_PROMPT if self.config.researcher_tools == "single" else RESEARCHER_PROMPT
+            system_prompt = SINGLE_AGENT_PROMPT
             if rubric:
                 system_prompt += "\n\nAdditional research and delivery requirements:\n" + rubric
         else:
+            plugin_sections: list[str] = []
             model_tools = tool_registry
             for plugin in self.plugins:
                 sec = plugin.system_prompt_section(state, ctx)
@@ -496,7 +494,7 @@ class ResearchKernel:
                 plugin_sections.extend(self.modules.system_prompt_sections(state, ctx))
             system_prompt = assemble_system_prompt(plugin_sections, rubric=rubric)
         tool_schemas = [t.openai_schema() for t in model_tools.values() if self.host.policy.permits("main", t.permissions)]
-        if researcher and researcher.single:
+        if researcher:
             state.metadata["tool_schema_tokens"] = int(len(json.dumps(tool_schemas, ensure_ascii=False)) / 3.5)
         self._emit(
             "run_start",

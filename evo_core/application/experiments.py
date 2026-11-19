@@ -43,12 +43,18 @@ class ExperimentGateway:
         self._studies.add(job.study_id)
         self.store.project_job(job, self.registry.provider("experiment.execution"))
         job = self.store.get_job(job.id)
-        for _, key in ((job.result or {}).get("artifacts") or {}).items():
-            try: self.artifacts.read(key)
+        digests = list(((job.result or {}).get("artifacts") or {}).values())
+        for check in (job.checks or ()):
+            digests.extend((check.get("artifacts") or {}).values())
+            digests.extend((check.get("source_manifest") or {}).values())
+        for key in dict.fromkeys(k for k in digests if k):
+            try:
+                self.artifacts.read(key)
             except FileNotFoundError:
                 value = self.provider.read_artifact(digest=key)
                 content = base64.b64decode(value["content"], validate=True)
-                if self.artifacts.put(content) != key: raise ValueError("Experiment artifact hash mismatch")
+                if self.artifacts.put(content) != key:
+                    raise ValueError("Experiment artifact hash mismatch")
         return job
 
     def submit(self, study_id, plan_version, spec, request_key, **kwargs):

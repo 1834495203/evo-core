@@ -56,9 +56,7 @@ class SanityGatePlugin(BasePlugin):
         if tool_name not in {"run_in_background", "submit_experiment"}:
             return ToolCallDecision(action="allow")
 
-        if ctx.config.researcher_tools == "single" and tool_name == "submit_experiment":
-            # A trial uses precisely the declared source. Other drafts and a prior
-            # global test receipt are irrelevant to this frozen experiment.
+        if tool_name == "submit_experiment":
             if scfg.check_python_syntax:
                 files = {*arguments.get("files", []), arguments.get("entrypoint"), arguments.get("check_entrypoint")}
                 try:
@@ -68,30 +66,6 @@ class SanityGatePlugin(BasePlugin):
                 except (SyntaxError, OSError, ValueError) as exc:
                     return ToolCallDecision(action="block", source=self.name, feedback=str(exc))
             return ToolCallDecision(action="allow")
-
-        submission_id = (arguments.get("code_submission") or arguments.get("code_submission_id")) if tool_name == "submit_experiment" else None
-        registry = ctx.module_registry or (ctx.research_system.modules if ctx.research_system else None)
-        if submission_id and registry and registry.has_capability("code.implementation"):
-            from ..application.coding import coding_service
-            coding = coding_service(registry, ctx.workspace)
-            try:
-                submission = coding.inspect(submission_id)
-                manifest = submission["details"]["manifest"]
-                if scfg.check_python_syntax:
-                    for name in manifest:
-                        if name.endswith(".py"):
-                            ast.parse(coding.inspect(submission["id"], name)["content"], filename=name)
-                receipt = submission["details"].get("validation") or {}
-                if scfg.enforce_test_before_sweep and not (
-                    receipt.get("passed") is True and receipt.get("source_manifest") == manifest
-                    and int(receipt.get("tests_run", 0)) > 0
-                ):
-                    return ToolCallDecision(action="block", source=self.name,
-                        feedback=f"Submission {submission_id} has no passing test receipt for its frozen snapshot. "
-                                 f"Run test_code_submission(submission_id='{submission_id}'); unrelated workspace files need not be included.")
-                return ToolCallDecision(action="allow")
-            except Exception as exc:
-                return ToolCallDecision(action="block", source=self.name, feedback=f"Cannot validate submission {submission_id}: {exc}")
 
         if scfg.check_python_syntax:
             errors = check_python_tree(ctx.workspace)

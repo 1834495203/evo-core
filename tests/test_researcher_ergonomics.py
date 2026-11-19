@@ -19,8 +19,8 @@ from evo_core.system.storage.artifacts import ArtifactStore
 from evo_core.system.storage.sqlite import SqliteResearchStore
 
 
-def _tool(name: str, **args) -> ToolCallRequest:
-    return ToolCallRequest(uuid4().hex, name, json.dumps(args), args)
+def _tool(tool_name: str, /, **args) -> ToolCallRequest:
+    return ToolCallRequest(uuid4().hex, tool_name, json.dumps(args), args)
 
 
 def _resp(*calls: ToolCallRequest) -> LLMResponse:
@@ -273,3 +273,217 @@ def test_edit_file_handles_crlf_and_provides_line_hints_on_error(tmp_path: Path)
         new_string="def beta():\n    return 3",
     )
     assert "Closest section" in miss and "def beta():" in miss
+
+
+def test_nested_metrics_path_aliases_forwarded_options_and_compact_verify(tmp_path: Path) -> None:
+    cfg = _single_cfg(tmp_path, "rt002_meta")
+    step = 0
+    base_id = ""
+    nested_id = ""
+
+    nested_script = (
+        "import json\n"
+        "from pathlib import Path\n"
+        "Path('outputs').mkdir(exist_ok=True)\n"
+        "Path('outputs/nested_metrics.json').write_text(json.dumps({\n"
+        "    'meta': {'algo': 'hnsw', 'dim': 128, 'notes': 'n' * 650},\n"
+        "    'datasets': [{'name': 'sift', 'recall': 0.95}],\n"
+        "}), encoding='utf-8')\n"
+    )
+    checker_script = (
+        "import json\n"
+        "from pathlib import Path\n"
+        "m = json.loads(Path('outputs/nested_metrics.json').read_text(encoding='utf-8'))\n"
+        "ok = m['datasets'][0]['recall'] >= 0.9\n"
+        "Path('outputs/checks.json').write_text(json.dumps({'checks': [{'name': 'recall_ok', 'passed': ok}]}), encoding='utf-8')\n"
+    )
+    base_script = (
+        "import json\n"
+        "from pathlib import Path\n"
+        "Path('outputs').mkdir(exist_ok=True)\n"
+        "Path('outputs/metrics.json').write_text(json.dumps({'score': 0.5}), encoding='utf-8')\n"
+    )
+
+    class Model:
+        api_key = "sk-offline-rt002"
+
+        def complete(self, messages, *, tools=None, **kwargs):
+            nonlocal step, base_id, nested_id
+            step += 1
+            if step == 1:
+                return _resp(
+                    _tool("write_file", file_path="base.py", content=base_script),
+                    _tool("write_file", file_path="pkg/__init__.py", content=""),
+                    _tool("write_file", file_path="pkg/nested_exp.py", content=nested_script),
+                    _tool("write_file", file_path="checker.py", content=checker_script),
+                    _tool(
+                        "run_experiment",
+                        name="base",
+                        purpose="Baseline run",
+                        comparison="Baseline score",
+                        metrics=["score"],
+                        entrypoint="base.py",
+                    ),
+                )
+            if step == 2:
+                base_brief = _out(messages, "run_experiment")
+                base_id = base_brief["job_id"]
+                assert base_brief["results_dir"] == f"results/{base_id}"
+                assert base_brief["metrics_file"] == f"results/{base_id}/metrics.json"
+                assert "verification_hint" in base_brief
+                assert any(p.startswith(f"results/{base_id}/") for p in base_brief["artifact_files"])
+                return _resp(
+                    _tool(
+                        "run_experiment",
+                        name="nested",
+                        purpose="Nested HNSW module run",
+                        comparison="Nested recall vs baseline",
+                        metrics=["recall"],
+                        entrypoint="pkg/nested_exp.py",
+                        files=["pkg/__init__.py", "pkg/nested_exp.py", "checker.py"],
+                        timeout_seconds=120,
+                        parent_id=base_id,
+                        metrics_path="outputs/nested_metrics.json",
+                        check_runner="checks_json",
+                        module=True,
+                    ),
+                )
+            if step == 3:
+                nested_brief = _out(messages, "run_experiment")
+                nested_id = nested_brief["job_id"]
+                assert nested_brief["metrics"]["meta"]["algo"] == "hnsw"
+                assert nested_brief["metrics"]["datasets"][0]["recall"] == 0.95
+                assert set(nested_brief["metric_keys"]) == {"meta", "datasets"}
+                assert nested_brief["results_dir"] == f"results/{nested_id}"
+                assert nested_brief["metrics_file"] == f"results/{nested_id}/nested_metrics.json"
+                assert nested_brief["timeout_seconds"] == 120
+                assert nested_brief["parent_id"] == base_id
+                assert "verification_hint" in nested_brief
+                assert f"results/{nested_id}/nested_metrics.json" in nested_brief["artifact_files"]
+                return _resp(
+                    _tool("read_file", file_path=f"results/{nested_id}/outputs/nested_metrics.json"),
+                    _tool("read_evidence", reference=nested_id, file_path=f"results/{nested_id}/outputs/nested_metrics.json"),
+                    _tool("verify_experiment", job_id=nested_id, checker="checker.py", runner="checks_json"),
+                )
+            if step == 4:
+                file_msg = next(m["content"] for m in reversed(messages) if m.get("name") == "read_file")
+                assert '"algo": "hnsw"' in file_msg
+                ev = _out(messages, "read_evidence")
+                assert '"algo": "hnsw"' in ev["content"]
+                receipt = _out(messages, "verify_experiment")
+                assert receipt["checks_passed"] is True
+                assert receipt["passed_count"] == 1 and receipt["failed_count"] == 0
+                assert receipt["checks"][0]["name"] == "recall_ok"
+                assert "metrics" not in receipt and "source_manifest" not in receipt
+                return LLMResponse(f"Verified nested HNSW recall 0.95 ({nested_id}) over {base_id}.", "")
+            return LLMResponse("Done.", "")
+
+    res = ResearchKernel(cfg, llm_client=Model()).run("Test rt-002 nested metrics and verify receipt.")
+    assert res.status == "completed", res.error
+    run_dir = Path(cfg.run_dir)
+    snap = SqliteResearchStore(run_dir / "system/research.sqlite3").snapshot(res.study_id)
+    nested_job = next(j for j in snap["jobs"] if j["id"] == nested_id)
+    assert nested_job["spec"]["timeout_seconds"] == 120
+    assert nested_job["spec"]["parent_id"] == base_id
+    assert nested_job["spec"]["metrics_path"] == "outputs/nested_metrics.json"
+    assert nested_job["spec"]["check_runner"] == "checks_json"
+    assert nested_job["spec"]["module"] is True
+    assert (run_dir / "progress_index.json").is_file()
+    from evo_core.application.researcher import ResearcherTools
+    from evo_core.system import build_system
+
+    rt = ResearcherTools(
+        SimpleNamespace(
+            research_system=build_system(run_dir / "system"),
+            module_registry=SimpleNamespace(has_capability=lambda *a: False),
+            sandbox=SimpleNamespace(science_python_dir=None),
+            workspace=Path(cfg.workspace),
+            run_dir=run_dir,
+            llm_client=SimpleNamespace(api_key=None),
+            study_id=res.study_id,
+        ),
+        SimpleNamespace(plugins=[]),
+        {},
+    )
+    index = rt.progress_index(snap)
+    assert index["latest_checked_result"]["id"] == nested_id
+    assert index["latest_checked_result"]["metrics"]["datasets[0].recall"] == 0.95
+    assert index["unchecked_successful_runs"] == [base_id]
+
+
+def test_inline_diagnostic_and_wait_for_evidence_compactor_protection(tmp_path: Path) -> None:
+    cfg = _single_cfg(tmp_path, "inline_diag_meta")
+    step = 0
+    async_ref = ""
+
+    class DiagModel:
+        api_key = "sk-offline-inline"
+
+        def complete(self, messages, *, tools=None, **kwargs):
+            nonlocal step, async_ref
+            step += 1
+            if step == 1:
+                return _resp(
+                    _tool("run_diagnostic", purpose="Inline probe", code="print('inline ok')", kind="environment"),
+                    _tool(
+                        "run_diagnostic",
+                        purpose="Async inline",
+                        code="import time\ntime.sleep(0.05)\nprint('async inline done')",
+                        kind="analysis",
+                        wait=False,
+                    ),
+                )
+            if step == 2:
+                diags = [
+                    json.loads(m["content"].split("\n\n[System Notice]", 1)[0])
+                    for m in messages
+                    if m.get("role") == "tool" and m.get("name") == "run_diagnostic"
+                ]
+                assert diags[0]["status"] == "succeeded"
+                assert "inline ok" in diags[0]["stdout_tail"]
+                assert diags[1]["status"] == "running"
+                assert "wait_for_evidence" in diags[1]["note"]
+                async_ref = diags[1]["reference"]
+                assert not (Path(cfg.workspace) / "_inline_diag.py").exists()
+                return _resp(_tool("wait_for_evidence", experiments=[async_ref], wait_seconds=30))
+            if step == 3:
+                waited = _out(messages, "wait_for_evidence")
+                assert isinstance(waited, list) and len(waited) == 1
+                assert waited[0]["status"] == "succeeded"
+                return LLMResponse("Inline diagnostics completed.", "")
+            return LLMResponse("Done.", "")
+
+    res = ResearchKernel(cfg, llm_client=DiagModel()).run("Test inline run_diagnostic.")
+    assert res.status == "completed", res.error
+
+    # Verify ContextCompactorPlugin._clear_old_output preserves wait_for_evidence outputs
+    comp_cfg = _single_cfg(tmp_path, "comp_protect_meta")
+    comp_cfg.plugins.compactor.context_limit_tokens = 4000
+    comp_cfg.plugins.compactor.edit_ratio = 0.25
+    comp_cfg.plugins.compactor.trigger_ratio = 0.95
+    comp_cfg.plugins.compactor.min_clear_tokens = 1
+    comp_cfg.plugins.compactor.keep_recent_tools = 0
+    big_wait = json.dumps([{"job_id": "exp_1", "metrics": {"recall": 0.95, "note": "w" * 900}}])
+    big_exec = "x" * 1200 + "\n[Command succeeded]"
+    state = RunState(run_id="protect_wait", task_prompt="Protect wait_for_evidence")
+    state.messages = [
+        {"role": "user", "content": state.task_prompt},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "w1", "type": "function", "function": {"name": "wait_for_evidence", "arguments": "{}"}}]},
+        {"role": "tool", "name": "wait_for_evidence", "tool_call_id": "w1", "content": big_wait},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "e1", "type": "function", "function": {"name": "execute", "arguments": "{}"}}]},
+        {"role": "tool", "name": "execute", "tool_call_id": "e1", "content": big_exec},
+        {"role": "assistant", "content": "R " * 1200},
+    ]
+    events = []
+    ctx = SimpleNamespace(
+        config=comp_cfg,
+        research_system=SimpleNamespace(artifacts=ArtifactStore(tmp_path / "comp_artifacts")),
+        run_dir=tmp_path / "comp_protect_meta",
+        llm_client=SimpleNamespace(api_key=None),
+        emit_event=lambda name, **details: events.append((name, details)),
+    )
+    (tmp_path / "comp_protect_meta").mkdir(parents=True, exist_ok=True)
+    ContextCompactorPlugin().before_model_call(state, [{"role": "system", "content": "sys"}, *state.messages], ctx)
+    assert state.messages[2]["content"] == big_wait
+    assert state.messages[4]["content"].startswith("[Archived tool output]")
+    assert any(name == "context_tools_cleared" for name, _ in events)

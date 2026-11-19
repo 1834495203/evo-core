@@ -11,7 +11,6 @@ from .literature import LiteratureSearchPlugin
 from .memory import MemoryPlugin
 from .sanity_gate import SanityGatePlugin
 from .skills import SkillsPlugin
-from .subagents import SubagentsPlugin
 
 
 def load_plugins(config: CoreConfig) -> list[ResearchPlugin]:
@@ -23,7 +22,6 @@ def load_plugins(config: CoreConfig) -> list[ResearchPlugin]:
         ResearchHarnessPlugin(),
         SkillsPlugin(),
         MemoryPlugin(),
-        SubagentsPlugin(),
         SanityGatePlugin(),
     ]
 
@@ -36,6 +34,5 @@ __all__ = [
     "ResearchHarnessPlugin",
     "SanityGatePlugin",
     "SkillsPlugin",
-    "SubagentsPlugin",
     "load_plugins",
 ]

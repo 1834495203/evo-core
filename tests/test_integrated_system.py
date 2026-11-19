@@ -20,7 +20,6 @@ from evo_core.plugins import (
     LiteratureSearchPlugin,
     ResearchHarnessPlugin,
     SanityGatePlugin,
-    SubagentsPlugin,
 )
 from evo_core.plugins.literature import _reconstruct_openalex_abstract
 from evo_core.system import build_system
@@ -104,62 +103,6 @@ def test_before_tool_call_blocks_syntax_error_and_untested_sweep(tmp_path: Path)
     assert "not been verified" in blocked_events[1]["reason"]
     # Only the 3rd launch succeeded after test ran
     assert len(list((tmp_path / "ws" / ".bg_processes").glob("*.log"))) == 1
-
-
-def test_subagent_shares_hooks_and_respects_budget(tmp_path: Path) -> None:
-    # Shared hook test: subagent cannot run_in_background with unverified Python edit
-    cfg1 = load_config(overrides={"workspace": str(tmp_path / "ws1"), "run_dir": str(tmp_path / "m1")})
-    events1: list[dict[str, Any]] = []
-    llm1 = ScriptedLLM(
-        [
-            LLMResponse(
-                content="",
-                reasoning_content="",
-                tool_calls=[_tc("p1", "delegate_task", {"role": "code", "instruction": "Write and launch."})],
-            ),
-            # Child calls:
-            LLMResponse(
-                content="",
-                reasoning_content="",
-                tool_calls=[
-                    _tc("s1", "write_file", {"file_path": "src/sub.py", "content": "x = 1\n"}),
-                    _tc("s2", "run_in_background", {"command": "python -c \"print('no')\""}),
-                ],
-            ),
-            LLMResponse(content="Subagent finished after hook block.", reasoning_content=""),
-            # Parent finish:
-            LLMResponse(content="Done.", reasoning_content=""),
-        ]
-    )
-    k1 = ResearchKernel(cfg1, plugins=[SanityGatePlugin(), SubagentsPlugin()], llm_client=llm1, on_event=events1.append)
-    res1 = k1.run("Test subagent shared hooks.")
-    assert res1.status == "completed"
-    blocked = [e for e in events1 if e["event"] == "tool_blocked"]
-    assert len(blocked) == 1
-    assert blocked[0]["actor"] == "subagent:code"
-
-    # Shared budget test: subagent calls count toward max_calls
-    cfg2 = load_config(overrides={"workspace": str(tmp_path / "ws2"), "run_dir": str(tmp_path / "m2")})
-    cfg2.plugins.budget.max_calls = 3
-    llm2 = ScriptedLLM(
-        [
-            LLMResponse(
-                content="",
-                reasoning_content="",
-                tool_calls=[_tc("p1", "delegate_task", {"role": "code", "instruction": "Burn budget."})],
-            ),
-            # Child step 1 (effective=2):
-            LLMResponse(content="", reasoning_content="", tool_calls=[_tc("s1", "think", {"reflection": "1"})]),
-            # Child step 2 (effective=3):
-            LLMResponse(content="", reasoning_content="", tool_calls=[_tc("s2", "think", {"reflection": "2"})]),
-            # Child step 3 should be prevented by budget!
-            LLMResponse(content="Should not reach here", reasoning_content=""),
-        ]
-    )
-    k2 = ResearchKernel(cfg2, plugins=[BudgetPlugin(), SubagentsPlugin()], llm_client=llm2)
-    res2 = k2.run("Test subagent budget.")
-    assert res2.status == "stopped"
-    assert res2.acceptance == "unverified_budget_stop"
 
 
 def test_default_plugins_finish_without_reviewer_or_fabricated_acceptance(tmp_path: Path) -> None:
@@ -343,12 +286,11 @@ def test_kernel_delivery_preserves_experiment_checks_without_final_review(tmp_pa
     test_code = "def test_sanity():\n    assert 1 + 1 == 2\n"
 
     scripted_turns = [
-        # Turn 1: Read seed paper + write code + tests + run sanity test
+        # Turn 1: Write code + tests + run sanity test
         LLMResponse(
             content="",
             reasoning_content="",
             tool_calls=[
-                _tc("c1", "read_paper_fulltext", {"identifier_or_url": "papers/seed.md"}),
                 _tc("c2", "write_file", {"file_path": "src/exp_bad.py", "content": bad_code}),
                 _tc("c3", "write_file", {"file_path": "src/exp_good.py", "content": good_code}),
                 _tc("c4", "write_file", {"file_path": "src/check_exp.py", "content": check_code}),
@@ -356,22 +298,24 @@ def test_kernel_delivery_preserves_experiment_checks_without_final_review(tmp_pa
                 _tc("c6", "execute", {"command": "python -m pytest tests/test_sanity.py", "purpose": "test"}),
             ],
         ),
-        # Turn 2: Launch both experiments asynchronously via harness and poll completion
+        # Turn 2: Launch both experiments asynchronously and wait for evidence
         LLMResponse(
             content="",
             reasoning_content="",
             tool_calls=[
-                _tc("c7", "submit_experiment", {
-                    "purpose": "Buggy baseline", "entrypoint": "src/exp_bad.py",
-                    "files": ["src/exp_bad.py", "src/check_exp.py"], "protocol": "p1", "data_version": "d1",
-                    "check_entrypoint": "src/check_exp.py", "request_key": "k_bad", "wait": False,
+                _tc("c7", "run_experiment", {
+                    "name": "bad", "purpose": "Buggy baseline", "comparison": "vs threshold",
+                    "metrics": ["score"], "entrypoint": "src/exp_bad.py",
+                    "files": ["src/exp_bad.py", "src/check_exp.py"], "data_version": "d1",
+                    "check_entrypoint": "src/check_exp.py", "wait": False,
                 }),
-                _tc("c8", "submit_experiment", {
-                    "purpose": "Improved method", "entrypoint": "src/exp_good.py",
-                    "files": ["src/exp_good.py", "src/check_exp.py"], "protocol": "p1", "data_version": "d1",
-                    "check_entrypoint": "src/check_exp.py", "request_key": "k_good", "wait": False,
+                _tc("c8", "run_experiment", {
+                    "name": "good", "purpose": "Improved method", "comparison": "vs threshold",
+                    "metrics": ["score"], "entrypoint": "src/exp_good.py",
+                    "files": ["src/exp_good.py", "src/check_exp.py"], "data_version": "d1",
+                    "check_entrypoint": "src/check_exp.py", "wait": False,
                 }),
-                _tc("c9", "poll_experiments", {"wait_seconds": 15}),
+                _tc("c9", "wait_for_evidence", {"wait_seconds": 15}),
             ],
         ),
     ]

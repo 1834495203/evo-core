@@ -15,7 +15,6 @@ from evo_core.plugins import (
     MemoryPlugin,
     SanityGatePlugin,
     SkillsPlugin,
-    SubagentsPlugin,
     load_plugins,
 )
 from evo_core.protocol import HookContext, RunState
@@ -40,7 +39,6 @@ def _tc(tc_id: str, name: str, args: dict[str, Any]) -> ToolCallRequest:
 def test_plugins_toggle_cleanly_from_config() -> None:
     cfg = CoreConfig()
     cfg.plugins.literature.enabled = False
-    cfg.plugins.subagents.enabled = False
     cfg.plugins.memory.mode = "off"
     enabled = [p.name for p in load_plugins(cfg) if p.enabled(cfg)]
     assert "literature" not in enabled
@@ -143,7 +141,7 @@ def test_compactor_offloads_large_output_and_compacts_history(tmp_path: Path) ->
     assert any("<compacted_history>" in str(m.get("content", "")) for m in outgoing)
 
 
-def test_subagent_and_skills_plugins_work_end_to_end(tmp_path: Path) -> None:
+def test_skills_plugin_works_end_to_end(tmp_path: Path) -> None:
     skills_dir = tmp_path / "skills" / "demo-skill"
     skills_dir.mkdir(parents=True)
     (skills_dir / "SKILL.md").write_text("---\nname: demo-skill\ndescription: Demo guide\n---\nFollow steps.", encoding="utf-8")
@@ -160,20 +158,16 @@ def test_subagent_and_skills_plugins_work_end_to_end(tmp_path: Path) -> None:
                 reasoning_content="",
                 tool_calls=[
                     _tc("c1", "read_skill", {"name": "demo-skill"}),
-                    _tc("c2", "delegate_task", {"role": "writing", "instruction": "Write note"}),
                 ],
             ),
-            # Child response inside delegate_task:
-            LLMResponse(content="Child writing done.", reasoning_content=""),
-            # Parent finish:
             LLMResponse(content="All complete.", reasoning_content=""),
         ]
     )
     kernel = ResearchKernel(
         cfg,
-        plugins=[BudgetPlugin(), SkillsPlugin(), SubagentsPlugin()],
+        plugins=[BudgetPlugin(), SkillsPlugin()],
         llm_client=llm,
     )
-    res = kernel.run("Run skill + subagent")
+    res = kernel.run("Run skill")
     assert res.status == "completed"
     assert res.model_calls == 2

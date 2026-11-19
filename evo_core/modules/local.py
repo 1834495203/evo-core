@@ -335,184 +335,6 @@ class LocalLiterature:
                 "next_offset": start+cap if start+cap < len(content) else None, "locator": details.get("locator")}
 
 
-class LocalCoding:
-    def system_prompt_section(self, state, ctx):
-        if not self.require_review:
-            return None
-        return (
-            "# Coding workflow\n"
-            "Use `create_coding_task` + `implement_coding_task` for code work inside Coder's isolated workspace (`coder/`). "
-            "Coder self-reviews/checks code; inspect/test submissions and pass the approved submission to `submit_experiment`."
-        )
-
-    def __init__(self, root, require_review=False, runner=None):
-        self.root = Path(root)
-        self.docs = SQLiteDocuments(self.root / "coding.sqlite3")
-        self.artifacts = ArtifactStore(self.root / "code")
-        self.require_review = require_review
-        self.runner = runner
-
-    def task(self, text, *, name: str = "", seed_dir: str = "", base_experiment: str = ""):
-        extra = {}
-        if seed_dir:
-            extra["seed_dir"] = str(seed_dir)
-        if base_experiment:
-            extra["base_experiment"] = str(base_experiment)
-        return self.docs.put("coding_task", text, name=name, **extra)
-
-    def task_record(self, task_id):
-        return self.docs.resolve(task_id, "coding_task")
-
-    def implement(self, task_id: str, instruction: str = "", *, ctx=None) -> dict:
-        task_record = self.task_record(task_id)
-        canonical_id = task_record["id"]
-        if task_record["kind"] != "coding_task":
-            raise ValueError("Expected coding task")
-        if self.runner is not None:
-            return self.runner(canonical_id, task_record, instruction, ctx)
-        if ctx is None:
-            raise ValueError("Coding implementation requires an active HookContext or custom runner")
-        from ..plugins.subagents import SubagentsPlugin
-        prompt_parts = [f"Coding task_id: {canonical_id}", f"Task name: {task_record.get('details', {}).get('name') or canonical_id}", f"Specification:\n{task_record['text']}"]
-        if instruction and instruction.strip():
-            prompt_parts.append(f"Additional instructions:\n{instruction.strip()}")
-        prompt_parts.append(
-            "After writing/editing files, self-review and verify your code, then call "
-            "`submit_code(task_id=..., files=[...], run={...}, name=...)` and report the submission name/ID."
-        )
-        output = SubagentsPlugin().run_role("coder", "\n\n".join(prompt_parts), ctx)
-        submissions = [
-            s["id"] for s in self.docs.search("", "code_submission")
-            if (s.get("details") or {}).get("task_id") == canonical_id
-        ]
-        return {"task_id": canonical_id, "output": output, "submissions": submissions}
-
-    def submit(self, task_id, source_dir, files, run, *, actor: str = "coder", test_paths=None, name: str = "", origin: str = ""):
-        task_rec = self.task_record(task_id)
-        canonical_task_id = task_rec["id"]
-        clean_files: list[str] = []
-        for f in files:
-            cf = _clean_rel(f)
-            if cf and cf not in clean_files:
-                clean_files.append(cf)
-        normalized_run = dict(run or {})
-        for key in ("entrypoint", "check_entrypoint"):
-            if normalized_run.get(key):
-                cf = _clean_rel(normalized_run[key])
-                normalized_run[key] = cf
-                if cf and cf not in clean_files:
-                    clean_files.append(cf)
-        if normalized_run.get("metrics_path"):
-            normalized_run["metrics_path"] = _clean_rel(normalized_run["metrics_path"])
-        if normalized_run.get("input_jobs") is not None:
-            normalized_run["input_jobs"] = [str(x).strip() for x in normalized_run["input_jobs"] if str(x).strip()]
-        extra = {
-            "task_id": canonical_task_id,
-            "submitted_by": actor,
-            "files": clean_files,
-            "manifest": self.artifacts.freeze(Path(source_dir), tuple(clean_files)),
-            "run": normalized_run,
-            "approved": False,
-            "unit_test_paths": test_paths,
-            "source_dir": str(source_dir),
-        }
-        if origin:
-            extra["origin"] = origin
-        return self.docs.put("code_submission", "Code submitted for review", name=name, **extra)
-
-    def review(self, submission_id, approved, notes, *, actor: str = "researcher"):
-        old = self.docs.resolve(submission_id, "code_submission")
-        if old["kind"] != "code_submission":
-            raise ValueError("Expected code submission")
-        return self.docs.put(
-            old["kind"],
-            old["text"],
-            record_id=old["id"],
-            **{**old["details"], "approved": bool(approved), "review_notes": notes, "reviewed_by": actor},
-        )
-
-    def inspect(self, submission_id, file_path=""):
-        record = self.docs.resolve(submission_id, "code_submission")
-        if record["kind"] != "code_submission":
-            raise ValueError("Expected code submission")
-        if not file_path:
-            return record
-        clean = _clean_rel(file_path)
-        key = record["details"]["manifest"].get(clean)
-        if not key:
-            raise ValueError("File is not part of this submission")
-        raw = self.artifacts.read(key)
-        try:
-            return {"submission_id": record["id"], "file_path": clean,
-                    "content": raw.decode("utf-8"), "size": len(raw), "hash": key}
-        except UnicodeDecodeError:
-            return {"submission_id": record["id"], "file_path": clean,
-                    "encoding": "base64", "content": base64.b64encode(raw).decode("ascii"),
-                    "size": len(raw), "hash": key}
-
-    def authorize(self, submission_id, spec, *, resolve_experiment=None):
-        if not submission_id:
-            raise ValueError("Approved code submission required: pass code_submission_id from a reviewed submission")
-        record = self.docs.resolve(submission_id, "code_submission")["details"]
-        if not record.get("approved"):
-            raise ValueError("Code review approval required for this code version")
-        actual = self.artifacts.freeze(Path(spec.source_dir), tuple(spec.files))
-        if actual != record["manifest"]:
-            raise ValueError("Code changed after submission; submit and review the new version")
-        run = asdict(spec)
-        run.pop("source_dir")
-        run.pop("files")
-        actual_run = json.loads(json.dumps(run))
-        expected_run = {"check_runner": "auto", "input_jobs": [], "name": "", "code_submission_id": "", **record["run"]}
-        if not expected_run.get("input_jobs") and actual_run.get("input_jobs"):
-            expected_run["input_jobs"] = list(actual_run["input_jobs"])
-        if resolve_experiment is not None:
-            for contract in (expected_run, actual_run):
-                contract["input_jobs"] = list(dict.fromkeys(resolve_experiment(ref) for ref in contract["input_jobs"]))
-        for meta_key in ("purpose", "timeout_seconds", "parent_id", "name", "code_submission_id"):
-            if meta_key in actual_run:
-                expected_run[meta_key] = actual_run[meta_key]
-        if actual_run != expected_run:
-            diffs = {
-                k: {"approved": expected_run.get(k), "requested": actual_run.get(k)}
-                for k in sorted(set(expected_run) | set(actual_run))
-                if expected_run.get(k) != actual_run.get(k)
-            }
-            raise ValueError(f"Run specification differs from the approved submission: {diffs}")
-        return record["manifest"]
-
-    def test_submission(self, submission_id, *, timeout=60, python_executable=None, test_paths=None):
-        """Persist a pytest receipt bound to this submission's complete frozen manifest."""
-        import sys
-        from ..system.experiments.validation import run_pytest
-        submission = self.inspect(submission_id)
-        canonical_sub_id = submission["id"]
-        record = submission["details"]
-        selected = test_paths if test_paths is not None else record.get("unit_test_paths")
-        if selected is None:
-            selected = [name for name in record["manifest"] if Path(name).name.startswith("test_") or Path(name).name.endswith("_test.py")]
-            result_check = record["run"].get("check_entrypoint")
-            if len(selected) > 1 and result_check in selected:
-                selected.remove(result_check)
-        if not selected:
-            raise ValueError("No unit test paths in submission; declare test_paths containing frozen pytest test files")
-        if any(name not in record["manifest"] or not name.endswith(".py") for name in selected):
-            raise ValueError("test_paths must name Python files included in the frozen submission")
-        target = self.root / "test_runs" / uuid4().hex[:12]
-        self.artifacts.materialize(record["manifest"], target)
-        receipt = run_pytest(python_executable or sys.executable, target, targets=selected, timeout=timeout)
-        output = receipt.pop("stdout") + receipt.pop("stderr")
-        receipt.update(submission_id=canonical_sub_id, manifest=record["manifest"],
-                       source_manifest=record["manifest"], scope="submission", output=output[-24000:],
-                       test_paths=list(selected),
-                       log_hash=self.artifacts.put(output.encode()))
-        report = target / "outputs/pytest.xml"
-        if report.is_file(): receipt["report_hash"] = self.artifacts.put(report.read_bytes())
-        self.docs.put(submission["kind"], submission["text"], record_id=canonical_sub_id,
-                      **{**record, "validation": receipt})
-        return receipt
-
-
 class LocalContexts:
     def __init__(self, root):
         self.root = Path(root)
@@ -674,14 +496,6 @@ def notebook_factory(ctx, registry, options):
     return SQLiteDocuments(ctx.root / "notebook.sqlite3", mirror_dir=ctx.root / "notebook_md", prompt_index=True)
 
 
-def coding_factory(ctx, registry, options):
-    runner = options.get("runner")
-    if isinstance(runner, str):
-        from .registry import import_factory
-        runner = import_factory(runner)
-    return LocalCoding(ctx.root / "coding", options.get("require_review", False), runner=runner)
-
-
 def experiments_factory(ctx, registry, options):
     services = ctx.services
     if services is None:
@@ -725,16 +539,22 @@ class LocalExperiments:
         return self.services.store.resolve_job(reference, study_id=study_id)
 
     def environment_info(self, *, python_executable=None):
-        import subprocess, sys
+        import shutil, subprocess, sys
         probe = (
-            "import json,sys,platform,os,importlib.util,importlib.metadata\n"
-            "names={'numpy':'numpy','scipy':'scipy','pandas':'pandas','matplotlib':'matplotlib','pytest':'pytest','sklearn':'scikit-learn','torch':'torch'}\n"
+            "import json,sys,platform,os,shutil,importlib.util,importlib.metadata\n"
+            "names={'numpy':'numpy','scipy':'scipy','pandas':'pandas','matplotlib':'matplotlib',"
+            "'pytest':'pytest','sklearn':'scikit-learn','torch':'torch','h5py':'h5py','faiss':'faiss-cpu',"
+            "'numba':'numba','lightgbm':'lightgbm','xgboost':'xgboost','networkx':'networkx',"
+            "'statsmodels':'statsmodels','polars':'polars','pyarrow':'pyarrow','PIL':'pillow'}\n"
             "packages={}\n"
             "for module,dist in names.items():\n"
             " try: version=importlib.metadata.version(dist)\n"
             " except importlib.metadata.PackageNotFoundError: version=None\n"
             " packages[module]={'available':importlib.util.find_spec(module) is not None,'version':version}\n"
-            "print(json.dumps({'python':sys.version,'executable':sys.executable,'platform':platform.platform(),'cpu_count':os.cpu_count(),'packages':packages}))\n"
+            "usage=shutil.disk_usage('.')\n"
+            "print(json.dumps({'python':sys.version,'executable':sys.executable,'platform':platform.platform(),"
+            "'cpu_count':os.cpu_count(),'disk_free_gb':round(usage.free/(1024**3),2),"
+            "'gpu_available':shutil.which('nvidia-smi') is not None,'packages':packages}))\n"
         )
         process = subprocess.run([python_executable or sys.executable, "-B", "-X", "utf8", "-c", probe],
             capture_output=True, text=True, encoding="utf-8", timeout=30, check=True,

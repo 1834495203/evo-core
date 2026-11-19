@@ -17,8 +17,13 @@ from evo_core.system.storage.sqlite import SqliteResearchStore
 from evo_core.system.storage.artifacts import ArtifactStore
 
 
-TOOLS = {"find_papers", "read_paper", "start_experiment", "review_implementation",
-         "wait_for_evidence", "record_note", "read_evidence"}
+TOOLS = {
+    "find_papers", "read_paper", "read_evidence", "record_note",
+    "ls", "read_file", "write_file", "edit_file", "execute",
+    "run_experiment", "wait_for_evidence", "verify_experiment",
+    "run_diagnostic", "search_text",
+    "register_experiment_dataset", "list_experiment_datasets",
+}
 
 
 def config(tmp_path, run="meta"):
@@ -26,11 +31,6 @@ def config(tmp_path, run="meta"):
         "workspace": str(tmp_path / "ws"),
         "run_dir": str(tmp_path / run),
     })
-    cfg.researcher_tools = "focused"
-    cfg.modules["coding"] = {
-        "enabled": True, "contract": "native",
-        "factory": "evo_core.modules.native:coding_factory", "options": {"require_review": True},
-    }
     return cfg
 
 
@@ -47,30 +47,10 @@ class Model:
 
     def __init__(self, researcher):
         self.researcher = researcher
-        self.coder_calls = 0
 
     def complete(self, messages, tools=None, **kwargs):
         names = {item["function"]["name"] for item in tools}
-        if "write_file" in names:
-            self.coder_calls += 1
-            if self.coder_calls == 1:
-                return response(
-                    tool("write_file", file_path="experiment.py",
-                         content="import json\nfrom pathlib import Path\ndef score(): return 7\n"
-                         "if __name__ == '__main__':\n"
-                         "    Path('outputs').mkdir(exist_ok=True)\n"
-                         "    Path('outputs/metrics.json').write_text(json.dumps({'score': score()}))\n"),
-                    tool("write_file", file_path="test_experiment.py",
-                         content="from experiment import score\ndef test_score(): assert score() == 7\n"),
-                    tool("write_file", file_path="check_experiment.py",
-                         content="import json\nfrom pathlib import Path\n"
-                         "metrics = json.loads(Path('outputs/metrics.json').read_text())\n"
-                         "Path('outputs/checks.json').write_text(json.dumps({'checks': "
-                         "[{'name': 'score', 'passed': metrics['score'] == 7}]}))\n"),
-                )
-            return LLMResponse("Implemented the experiment and independent check.", "")
         assert names == TOOLS
-        assert "poll_coding_tasks" not in messages[0]["content"]
         return self.researcher(messages)
 
 
@@ -89,43 +69,39 @@ def test_experiment_first_and_project_memory_through_research_kernel(tmp_path):
         if step == 1:
             return response(
                 tool("record_note", kind="hypothesis", text="The fixture returns a deterministic score."),
-                tool("start_experiment", name="fixture-score", design="Measure the fixed score"),
+                tool("write_file", file_path="experiment.py",
+                     content="import json\nfrom pathlib import Path\ndef score(): return 7\n"
+                     "if __name__ == '__main__':\n"
+                     "    Path('outputs').mkdir(exist_ok=True)\n"
+                     "    Path('outputs/metrics.json').write_text(json.dumps({'score': score()}))\n"),
+                tool("write_file", file_path="check_experiment.py",
+                     content="import json\nfrom pathlib import Path\n"
+                     "metrics = json.loads(Path('outputs/metrics.json').read_text())\n"
+                     "Path('outputs/checks.json').write_text(json.dumps({'checks': "
+                     "[{'name': 'score', 'passed': metrics['score'] == 7}]}))\n"),
+                tool("run_experiment", name="fixture-score", purpose="Measure the fixed score",
+                     comparison="Fixture score versus baseline 0", metrics=["score"],
+                     entrypoint="experiment.py", check_entrypoint="check_experiment.py"),
             )
         if step == 2:
-            return response(tool("wait_for_evidence"))
-        if step == 3:
-            ready = output(messages, "wait_for_evidence")
-            assert ready["status"] == "review", ready
+            res_exp = output(messages, "run_experiment")
+            assert res_exp["metrics"] == {"score": 7}
+            assert res_exp["checks_passed"] is True
             store = SqliteResearchStore(Path(cfg.run_dir) / "system/research.sqlite3")
             UserCommandInbox(store).send(store.list_studies()[0]["id"], "pause")
             return response(tool("record_note", kind="hypothesis", text="This write is blocked by pause."))
-        if step == 4:
-            assert "[Saved study evidence]" in messages[-1]["content"]
-            assert "The fixture returns a deterministic score." in messages[-1]["content"]
-            ready = output(messages, "wait_for_evidence")
-            return response(tool("read_evidence", reference=ready["id"], file_path="experiment.py"))
-        if step == 5:
-            assert "def score()" in output(messages, "read_evidence")["content"]
-            return response(tool("review_implementation", experiment_id=output(messages, "wait_for_evidence")["id"],
-                                 approved=True, rationale="Measures the requested score"))
-        if step == 6:
-            return response(tool("wait_for_evidence"))
-        result = output(messages, "wait_for_evidence")
-        assert result["status"] == "completed", result
-        assert result["result"]["metrics"] == {"score": 7}
-        assert result["result"]["checks_passed"]
-        job_id = result["result"]["job_id"]
-        if step == 7:
+        if step == 3:
+            res_exp = output(messages, "run_experiment")
+            job_id = res_exp["job_id"]
             return response(tool("record_note", kind="observation", text="The fixture score was 7.",
                                  refs=[job_id], scope="project"))
+        job_id = output(messages, "run_experiment")["job_id"]
         return LLMResponse(f"The fixture score was 7 ({job_id}).", "")
 
     result = ResearchKernel(cfg, llm_client=Model(researcher)).run("Measure the fixture score.")
     assert result.status == "paused", result.error
-    resumed = Model(researcher)
-    result = ResearchKernel(cfg, llm_client=resumed).run("Measure the fixture score.", resume=True)
+    result = ResearchKernel(cfg, llm_client=Model(researcher)).run("Measure the fixture score.", resume=True)
     assert result.status == "completed", result.error
-    assert resumed.coder_calls == 0
     assert (Path(cfg.workspace) / "final_report.md").is_file()
     assert (Path(cfg.run_dir) / "system/reports/research_bundle.zip").is_file()
 
@@ -178,15 +154,12 @@ def test_literature_only_report(tmp_path, monkeypatch):
     model = Model(researcher)
     result = ResearchKernel(cfg, llm_client=model).run("Read the fixture source and summarize it.")
     assert result.status == "completed", result.error
-    assert model.coder_calls == 0
     assert (Path(cfg.workspace) / "final_report.md").is_file()
     assert (Path(cfg.run_dir) / "system/reports/research_bundle.zip").is_file()
 
 
 def test_single_agent_delivers_two_incremental_checked_results(tmp_path):
     cfg = config(tmp_path)
-    cfg.researcher_tools = "single"
-    cfg.modules["coding"] = {"enabled": False}
     cfg.plugins.harness.max_experiments = 2
     calls = 0
     first = None
@@ -201,9 +174,7 @@ def test_single_agent_delivers_two_incremental_checked_results(tmp_path):
         def complete(self, messages, tools=None, **kwargs):
             nonlocal calls, first
             names = {item["function"]["name"] for item in tools}
-            assert names == {"find_papers", "read_paper", "read_evidence", "record_note",
-                             "ls", "read_file", "write_file", "edit_file", "run_experiment", "wait_for_evidence",
-                             "verify_experiment", "run_diagnostic", "search_text"}
+            assert names == TOOLS
             calls += 1
             if calls == 1:
                 return response(

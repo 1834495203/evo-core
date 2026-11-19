@@ -19,7 +19,6 @@ role_permissions: {}           # optional explicit grants per researcher/coder/q
 modules:
   literature: {enabled: true, contract: native, factory: evo_core.modules.native:literature_factory}
   notebook: {enabled: true, contract: native, factory: evo_core.modules.native:notebook_factory}
-  coding: {enabled: false}
   experiments: {enabled: true, contract: native, factory: evo_core.modules.native:experiments_factory}
   context: {enabled: true, contract: native, factory: evo_core.modules.native:context_factory}
   tracing: {enabled: true, contract: native, factory: evo_core.modules.native:tracing_factory}
@@ -63,11 +62,6 @@ plugins:
     enabled: true
     check_python_syntax: true
     enforce_test_before_sweep: true
-
-  subagents:
-    enabled: false
-    max_child_calls: 25
-    roles: [coder]
 
   memory:
     enabled: true

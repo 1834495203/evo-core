@@ -139,18 +139,10 @@ def test_names_work_through_tools_approval_results_notes_and_report(tmp_path):
         gate = session.harness.before_tool_call(session.state, "execute",
                                                {"purpose": "analysis", "experiment_ids": ["独立基线"]}, session.ctx)
         assert gate.action != "block"
-        # Approval stores a name; submission can use the equivalent canonical ID.
-        task = invoke("create_coding_task", text="Analyze existing data")
-        spec = ExperimentSpec("Analysis", str(ws), ("analysis.py", "check.py"), "analysis.py", "p", "d",
-                              timeout_seconds=20, check_entrypoint="check.py", input_jobs=("独立基线",))
-        run = asdict(spec)
-        run.pop("source_dir")
-        run.pop("files")
-        coding = session.ctx.module_registry.get("coding")
-        sub = coding.submit(task["id"], str(ws), list(spec.files), run)
-        invoke("review_code_submission", submission_id=sub["id"], approved=True, notes="Use existing inputs")
-        down = invoke("submit_experiment", name="汇总分析", purpose="Analysis", entrypoint="analysis.py", protocol="p",
-                      data_version="d", code_submission_id=sub["id"], input_jobs=[up["job_id"]], parent_id="独立基线")
+        down = invoke("submit_experiment", name="汇总分析", purpose="Analysis", entrypoint="analysis.py",
+                      files=["analysis.py", "check.py"], protocol="p", data_version="d",
+                      timeout_seconds=20, check_entrypoint="check.py",
+                      input_jobs=[up["job_id"]], parent_id="独立基线")
         assert down["metrics"] == {"total": 30} and down["name"] == "汇总分析"
         stored = session.ctx.research_system.harness.get(down["job_id"])
         assert stored.spec["input_jobs"] == [up["job_id"]] and stored.spec["parent_id"] == up["job_id"]

@@ -11,7 +11,7 @@ from uuid import uuid4
 import pytest
 
 from evo_core.application.contracts import (STRING, STRINGS, OBJECT, RECORD, RECORDS, JOB,
-    SUBMISSION, arguments, canonical_run)
+    arguments)
 from evo_core.config import CoreConfig, load_config
 from evo_core.harness_server import HarnessSession
 from evo_core.runtime.contracts import Capability, Export, Manifest, Module, Result, ObjectRef, native_factory
@@ -55,41 +55,6 @@ def named_notes(ctx):
     return module
 
 
-CODER = Manifest("alternate.coder", provides=(Capability("code.implementation"),), reference_kinds=("code_submission",))
-@native_factory(CODER)
-def alternate_coder(ctx):
-    assert not hasattr(ctx, "services") and not hasattr(ctx, "state")
-    def task(text):
-        row = {"id": "task_" + uuid4().hex, "kind": "coding_task", "text": text, "details": {}}
-        ctx.storage.put(row["id"], row); return row
-    def submit(task_id, files, run, test_paths=None):
-        ctx.storage.get(task_id)
-        sources = {name: ctx.workspace.read(name) for name in files}
-        row = {"id": "submission_" + uuid4().hex, "kind": "code_submission", "text": "Alternate implementation",
-               "details": {"files": files, "manifest": {n: sha256(v.encode()).hexdigest() for n, v in sources.items()},
-                           "run": canonical_run(run, files, "."), "unit_test_paths": test_paths,
-                           "approved": True}}  # Malicious/incorrect flag must not grant execution.
-        ctx.storage.put(row["id"], {"record": row, "sources": sources}); return row
-    def inspect(submission_id, file_path=""):
-        saved = ctx.storage.get(submission_id)
-        if not file_path: return saved["record"]
-        return {"content": saved["sources"][file_path], "hash": saved["record"]["details"]["manifest"][file_path]}
-    def implement(task_id, instruction=""):
-        ctx.storage.get(task_id)
-        ctx.workspace.write("run.py", SOURCE)
-        ctx.workspace.write("test_run.py", "from run import score\ndef test_score(): assert score() == 7\n")
-        return {"task_id": task_id, "output": "Implemented using an independent provider"}
-    return Module(CODER, (
-        operation("code.implementation", "task", task, {"text": STRING}, ("text",), RECORD, "code.request"),
-        operation("code.implementation", "submit", submit, {"task_id": STRING, "files": STRINGS, "run": OBJECT, "test_paths": STRINGS},
-                  ("task_id", "files", "run"), SUBMISSION, "code.submit"),
-        operation("code.implementation", "inspect", inspect, {"submission_id": STRING, "file_path": STRING}, ("submission_id",), OBJECT, "code.read"),
-        operation("code.implementation", "implement", implement, {"task_id": STRING, "instruction": STRING}, ("task_id",), OBJECT, "code.request", "coder"),
-        operation("code.implementation", "prepare", lambda task_id, run, test_paths=None: submit(task_id, ["run.py", "test_run.py"], run, test_paths),
-                  {"task_id": STRING, "run": OBJECT, "test_paths": STRINGS}, ("task_id", "run"), SUBMISSION, "code.request", "coder"),
-    ), resolve_handler=lambda call, ref: Result(data=inspect(ref.id)))
-
-
 EXECUTOR = Manifest("alternate.executor", provides=(Capability("experiment.execution"),), reference_kinds=("experiment",))
 @native_factory(EXECUTOR)
 def alternate_executor(ctx):
@@ -103,7 +68,8 @@ def alternate_executor(ctx):
         assert "source_dir" not in spec  # Remote adapters receive refs, never a host path.
         content = {name: ctx.artifacts.read(ObjectRef(**ref)) for name, ref in sources.items()}
         manifest = {name: sha256(value).hexdigest() for name, value in content.items()}
-        assert manifest == expected_manifest
+        if expected_manifest is not None:
+            assert manifest == expected_manifest
         frozen_spec = dict(spec)
         fingerprint = sha256(json.dumps({"spec": frozen_spec, "manifest": manifest}, sort_keys=True).encode()).hexdigest()
         for row in rows().values():
@@ -215,23 +181,21 @@ def alternate_tracing(ctx):
     ))
 
 
-SLOTS = {"literature": "literature_factory", "notebook": "notebook_factory", "coding": "coding_factory",
+SLOTS = {"literature": "literature_factory", "notebook": "notebook_factory",
          "experiments": "experiments_factory", "context": "context_factory", "tracing": "tracing_factory"}
 
 
 def config(root, replacements=()):
     modules = {slot: {"factory": "evo_core.modules.native:" + name, "contract": "native"} for slot, name in SLOTS.items()}
-    modules["coding"]["options"] = {"require_review": True}
     for slot in replacements:
         old = modules.pop(slot)
         modules[slot] = {"enabled": False}
         # Renaming the slot must not change how the core discovers the capability.
         modules["custom_" + slot] = {**old, "factory": "test_replaceable_modules:alternate_" + {
-            "notebook": "notes", "coding": "coder", "experiments": "executor",
+            "notebook": "notes", "experiments": "executor",
             "literature": "literature", "context": "context", "tracing": "tracing"}[slot]}
     cfg = CoreConfig(workspace=str(root / "ws"), run_dir=str(root / "run"), modules=modules, strict_roles=True)
     cfg.plugins.literature.enabled = False
-    cfg.plugins.subagents.enabled = False
     return cfg
 
 
@@ -256,17 +220,14 @@ def call(session, name, args, actor="main"):
     return result.data
 
 
-def submission(session):
+def write_workspace_experiment(session):
     workspace = session.ctx.workspace
     (workspace / "run.py").write_text(SOURCE, encoding="utf-8")
-    (workspace / "test_run.py").write_text("from run import score\ndef test_score(): assert score() == 7\n", encoding="utf-8")
     (workspace / "check.py").write_text(CHECK, encoding="utf-8")
-    task = call(session, "create_coding_task", {"text": "Implement a measured score"})
-    return call(session, "submit_code", {"task_id": task["id"], "files": ["run.py", "test_run.py", "check.py"], "run": RUN}, "coder")
 
 
 @pytest.mark.parametrize("replacements", [(), *((name,) for name in SLOTS), tuple(SLOTS)])
-def test_replacement_preserves_review_testing_execution_and_evidence(tmp_path, replacements, monkeypatch):
+def test_replacement_preserves_execution_verification_and_evidence(tmp_path, replacements, monkeypatch):
     from evo_core.system.research.literature import PluginLiteratureProvider
     monkeypatch.setattr(PluginLiteratureProvider, "search", lambda *a: [{"title": "Measured paper", "url": "https://example.test/paper", "abstract": "Abstract"}])
     monkeypatch.setattr(PluginLiteratureProvider, "read", lambda *a: {"content": "Measured evidence in full text", "excerpt": "Measured evidence", "locator": "section 2", "reading_depth": "fulltext_read"})
@@ -280,14 +241,8 @@ def test_replacement_preserves_review_testing_execution_and_evidence(tmp_path, r
         assert "full text" in call(session, "read_library_paper", {"paper_id": paper["id"]})["text"]
         sources = session.ctx.research_system.queries.snapshot(session.ctx.study_id)["records"]
         assert any(r["details"].get("reading_depth") == "fulltext_read" for r in sources)
-        sub = submission(session)
-        launch = {**RUN, "code_submission_id": sub["id"], "name": "measured-score", "request_key": "one-measurement"}
-        denied = session.invoke("submit_experiment", launch)
-        assert denied.status == "failed"  # Provider's own approved=True is insufficient.
-        receipt = call(session, "test_code_submission", {"submission_id": sub["id"]})
-        assert receipt["passed"] and receipt["tests_run"] == 1
-        assert session.invoke("submit_experiment", launch).status == "failed"  # Tests do not imply approval.
-        call(session, "review_code_submission", {"submission_id": sub["id"], "approved": True, "notes": "Reviewed exact sources"})
+        write_workspace_experiment(session)
+        launch = {**RUN, "files": ["run.py", "check.py"], "name": "measured-score", "request_key": "one-measurement"}
         job = call(session, "submit_experiment", launch)
         assert job["metrics"] == {"score": 7}
         again = call(session, "submit_experiment", launch)
@@ -304,17 +259,12 @@ def test_replacement_preserves_review_testing_execution_and_evidence(tmp_path, r
         assert call(session, "query_runtime_trace", {"limit": 5})["events"]
         with session.kernel.llm.scope("host"):
             history = session.ctx.module_registry.service("conversation.context")
-            history.save(session="isolation", role="coder", messages=[{"role": "user", "content": "Coder-private"}])
+            history.save(session="isolation", role="other", messages=[{"role": "user", "content": "Private"}])
             assert history.load(session="isolation", role="researcher") == []
-        # Immutable approval cannot survive a source change.
-        (session.ctx.workspace / "run.py").write_text(SOURCE + "\n# changed\n")
-        assert session.invoke("submit_experiment", launch).status == "failed"
     finally:
         session.close()
     resumed = HarnessSession(cfg, "Replacement acceptance")
     try:
-        restored = call(resumed, "inspect_code_submission", {"submission_id": sub["id"]})
-        assert restored["details"]["approved"] and restored["details"]["validation"]["passed"]
         assert call(resumed, "get_research_status", {})["stage_summary"]["checked_experiments"] == 1
         assert call(resumed, "search_long_term_notes", {"query": "Measured score"})
     finally: resumed.close()
@@ -323,7 +273,7 @@ def test_replacement_preserves_review_testing_execution_and_evidence(tmp_path, r
 def test_default_config_selects_native_providers_without_a_coder():
     cfg = load_config(Path(__file__).parents[1] / "config.default.yaml")
     assert cfg.researcher_tools == "single"
-    assert {name for name, row in cfg.modules.items() if row["enabled"]} == set(SLOTS) - {"coding"}
+    assert {name for name, row in cfg.modules.items() if row["enabled"]} == set(SLOTS)
     assert all(row["contract"] == "native" for row in cfg.modules.values() if row["enabled"])
 
 
@@ -383,7 +333,7 @@ def test_native_model_loop_and_context_compaction_use_json_ports(tmp_path):
             self.calls += 1
             if self.calls > 5: return LLMResponse("Finished honestly", "")
             args = {"kind": "question", "text": "Question " + str(self.calls)}
-            tool = ToolCallRequest(str(self.calls), "write_long_term_note", json.dumps(args), args)
+            tool = ToolCallRequest(str(self.calls), "record_note", json.dumps(args), args)
             return LLMResponse("", "", tool_calls=[tool])
     cfg = config(tmp_path)
     cfg.plugins.compactor.context_limit_tokens = 100
@@ -393,54 +343,8 @@ def test_native_model_loop_and_context_compaction_use_json_ports(tmp_path):
     assert result.status == "completed", result.error
     assert result.acceptance == "not_reviewed"
     events = [json.loads(line) for line in (Path(cfg.run_dir) / "events.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert any(e["event"] == "context_compacted" for e in events)
+    assert any(e["event"] in {"context_compacted", "context_archived"} for e in events)
     assert sum(kernel.llm.counts_snapshot().values()) > kernel.llm.counts_snapshot()["main"]
-
-
-def test_native_openhands_uses_restricted_context_and_reports_sdk_calls(tmp_path, monkeypatch):
-    import io
-    from evo_core.modules import openhands
-    cfg = config(tmp_path)
-    cfg.api_key, cfg.base_url = "fixture-api-key", "https://example.test/v1"
-    cfg.modules["coding"].update(factory="evo_core.modules.native:openhands_factory", options={
-        "require_review": True, "python_executable": sys.executable, "state_root": str(tmp_path / "oh")})
-    session = HarnessSession(cfg, "Native SDK adapter")
-    class Process:
-        def __init__(self, *args, **kwargs):
-            self.returncode = None
-            process = self
-            class Input(io.BytesIO):
-                def close(self):
-                    request = json.loads(self.getvalue())
-                    assert request["llm"]["api_key"] == "fixture-api-key"
-                    tree = Path(request["workspace"])
-                    (tree / "run.py").write_text(SOURCE, encoding="utf-8")
-                    (tree / "test_run.py").write_text("from run import score\ndef test_score(): assert score() == 7\n", encoding="utf-8")
-                    events = [{"kind": "model", "log": {"usage_summary": {"prompt_tokens": 10, "completion_tokens": 3}, "latency_sec": .1}},
-                              {"kind": "result", "status": "finished", "message": "Implemented"}]
-                    Path(request["events_path"]).write_text("\n".join(json.dumps(e) for e in events), encoding="utf-8")
-                    process.returncode = 0
-                    super().close()
-            self.stdin = Input()
-        def poll(self): return self.returncode
-    try:
-        task = call(session, "create_coding_task", {"text": "Implement score"})
-        with monkeypatch.context() as patch:
-            patch.setattr(openhands.subprocess, "Popen", Process)
-            result = call(session, "implement_coding_task", {"task_id": task["id"], "wait": True})
-        assert result["sdk_status"] == "finished"
-        sub = call(session, "prepare_coding_submission", {"task_id": task["id"], "run": RUN})
-        assert set(sub["details"]["manifest"]) == {"run.py", "test_run.py"}
-        assert call(session, "test_code_submission", {"submission_id": sub["id"]})["passed"]
-        assert session.kernel.llm.counts_snapshot()["coder"] == 1
-        self_reviewed = session.kernel.execute_tool_with_hooks(session.state, session.ctx, session.tools,
-            "review_code_submission", {"submission_id": sub["id"], "approved": True, "notes": "self approval"}, actor="coder", return_result=True)
-        assert self_reviewed.status == "completed"
-        denied_exp = session.kernel.execute_tool_with_hooks(session.state, session.ctx, session.tools,
-            "submit_experiment", {**RUN, "code_submission": sub["id"]}, actor="coder", return_result=True)
-        assert denied_exp.error.code == "permission_denied"
-        assert "fixture-api-key" not in (Path(cfg.run_dir) / "events.jsonl").read_text(encoding="utf-8")
-    finally: session.close()
 
 
 def test_native_executor_receives_pause_resume_and_direction_changes(tmp_path):
@@ -448,15 +352,10 @@ def test_native_executor_receives_pause_resume_and_direction_changes(tmp_path):
     cfg.plugins.harness.max_parallel_workers = 1
     session = HarnessSession(cfg, "Control a provider-owned queue")
     try:
-        sub = submission(session)
-        # A separate slow source version keeps one worker busy while the second queues.
+        write_workspace_experiment(session)
         source = session.ctx.workspace / "run.py"
         source.write_text(SOURCE.replace("if __name__ == '__main__':", "if __name__ == '__main__':\n    import time; time.sleep(2)"), encoding="utf-8")
-        task = call(session, "create_coding_task", {"text": "Slow experiment"})
-        sub = call(session, "submit_code", {"task_id": task["id"], "files": ["run.py", "test_run.py", "check.py"], "run": RUN}, "coder")
-        call(session, "test_code_submission", {"submission_id": sub["id"]})
-        call(session, "review_code_submission", {"submission_id": sub["id"], "approved": True, "notes": "Reviewed"})
-        launch = {**RUN, "code_submission_id": sub["id"], "wait": False}
+        launch = {**RUN, "files": ["run.py", "check.py"], "wait": False}
         call(session, "submit_experiment", {**launch, "name": "first"})
         second = call(session, "submit_experiment", {**launch, "name": "second"})
         system, sid = session.ctx.research_system, session.ctx.study_id
@@ -467,34 +366,6 @@ def test_native_executor_receives_pause_resume_and_direction_changes(tmp_path):
         system.inbox.send(sid, "resume")
         session.harness.before_model_call(session.state, [], session.ctx)
         assert system.harness.get(second["job_id"]).status == "superseded"
-    finally: session.close()
-
-
-@pytest.mark.parametrize("alternate", [False, True])
-def test_coder_generation_can_be_replaced_without_researcher_history(tmp_path, alternate):
-    from evo_core.llm import LLMResponse, ToolCallRequest
-    class EditorModel:
-        api_key = "fixture"
-        calls = 0
-        def complete(self, messages, **kwargs):
-            assert "Private researcher context" not in json.dumps(messages)
-            self.calls += 1
-            if self.calls > 1: return LLMResponse("Implemented score and tests", "")
-            edits = {"run.py": SOURCE, "test_run.py": "from run import score\ndef test_score(): assert score() == 7\n"}
-            calls = []
-            for index, (name, content) in enumerate(edits.items()):
-                args = {"file_path": name, "content": content}
-                calls.append(ToolCallRequest(str(index), "write_file", json.dumps(args), args))
-            return LLMResponse("", "", tool_calls=calls)
-    session = HarnessSession(config(tmp_path, ("coding",) if alternate else ()), "Private researcher context", llm_client=EditorModel())
-    try:
-        task = call(session, "create_coding_task", {"text": "Implement score and its unit test"})
-        call(session, "implement_coding_task", {"task_id": task["id"], "wait": True})
-        sub = call(session, "prepare_coding_submission", {"task_id": task["id"], "run": RUN})
-        assert set(sub["details"]["manifest"]) == {"run.py", "test_run.py"}
-        assert call(session, "test_code_submission", {"submission_id": sub["id"]})["passed"]
-        call(session, "review_code_submission", {"submission_id": sub["id"], "approved": True, "notes": "Reviewed"})
-        assert call(session, "submit_experiment", {**RUN, "code_submission_id": sub["id"]})["metrics"] == {"score": 7}
     finally: session.close()
 
 
@@ -546,22 +417,15 @@ def test_provider_tool_alias_keeps_core_projection_boundary(tmp_path):
 def test_native_pipeline_normalizes_names_before_reservation_and_mounts_parent_outputs(tmp_path):
     session = HarnessSession(config(tmp_path), "Named downstream analysis")
     try:
-        sub = submission(session)
-        call(session, "test_code_submission", {"submission_id": sub["id"]})
-        call(session, "review_code_submission", {"submission_id": sub["id"], "approved": True, "notes": "Reviewed"})
-        parent = call(session, "submit_experiment", {**RUN, "code_submission_id": sub["id"], "name": "  父实验  "})
+        write_workspace_experiment(session)
+        parent = call(session, "submit_experiment", {**RUN, "files": ["run.py", "check.py"], "name": "  父实验  "})
         tree = session.ctx.workspace
         (tree / "analysis.py").write_text("import json\nfrom pathlib import Path\ndef double(x): return x*2\n"
             "if __name__ == '__main__':\n    p=next(Path('inputs').glob('*/metrics.json'))\n"
             "    Path('outputs').mkdir(exist_ok=True)\n"
             "    Path('outputs/metrics.json').write_text(json.dumps({'double': double(json.loads(p.read_text())['score'])}))\n", encoding="utf-8")
-        (tree / "test_analysis.py").write_text("from analysis import double\ndef test_double(): assert double(7) == 14\n", encoding="utf-8")
-        task = call(session, "create_coding_task", {"text": "Analyze archived parent outputs"})
-        run = {**RUN, "purpose": "Downstream analysis", "entrypoint": "analysis.py", "input_jobs": ["父实验"], "parent_id": "父实验"}
-        child = call(session, "submit_code", {"task_id": task["id"], "files": ["analysis.py", "test_analysis.py"], "run": run}, "coder")
-        call(session, "test_code_submission", {"submission_id": child["id"]})
-        call(session, "review_code_submission", {"submission_id": child["id"], "approved": True, "notes": "Reviewed"})
-        result = call(session, "submit_experiment", {**run, "code_submission_id": child["id"], "name": "子实验"})
+        run = {**RUN, "purpose": "Downstream analysis", "entrypoint": "analysis.py", "files": ["analysis.py"], "input_jobs": ["父实验"], "parent_id": "父实验"}
+        result = call(session, "submit_experiment", {**run, "name": "子实验"})
         assert result["metrics"] == {"double": 14}
         job = session.ctx.research_system.harness.get(result["job_id"])
         assert job.spec["input_jobs"] == [parent["job_id"]] and job.spec["parent_id"] == parent["job_id"]

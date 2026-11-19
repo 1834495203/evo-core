@@ -10,8 +10,7 @@ from threading import RLock
 import base64
 import json
 
-from ..application.contracts import (STRING, STRINGS, OBJECT, RECORD, RECORDS,
-    SUBMISSION, JOB, arguments)
+from ..application.contracts import STRING, STRINGS, OBJECT, RECORD, RECORDS, JOB, arguments
 from ..runtime.contracts import Capability, Export, Manifest, Module, Result, ObjectRef, native_factory
 from .local import SQLiteDocuments, LocalLiterature, LocalContexts
 
@@ -81,79 +80,6 @@ def literature_factory(ctx):
         _export(cap, "candidate", lambda call, candidate_id: backend.candidate(candidate_id),
                 {"candidate_id": STRING}, ("candidate_id",), OBJECT, "literature.read"),
     ), resolve_handler=lambda call, ref: Result(data=backend.read_search(ref.id) if ref.kind == "paper_search" else backend.get(ref.id)))
-
-
-CODING_EVENTS = ("coder_sdk_event", "coder_backend_start", "coder_backend_progress", "coder_backend_end")
-CODING = Manifest("local.coding", provides=(Capability("code.implementation"),),
-                  reference_kinds=("code_submission", "coding_task"), events=CODING_EVENTS)
-
-
-def _coding_module(ctx, backend):
-    cap = "code.implementation"
-    workspace = Path(ctx.config["workspace"])
-    settings = dict(ctx.config.get("model_settings") or {})
-    # This compatibility view contains only this SDK's settings and host ports.
-    # It is constructed here; it is never the researcher's live context/state.
-    class SDKSettings:
-        max_output_tokens = settings.get("max_output_tokens", 24000)
-        request_timeout = settings.get("request_timeout", 180)
-        max_retries = settings.get("max_retries", 4)
-        thinking = settings.get("thinking", "enabled")
-        reasoning_effort = settings.get("reasoning_effort", "medium")
-        science_python = ctx.config.get("science_python")
-        plugins = SimpleNamespace(harness=SimpleNamespace(experiment_timeout_seconds=ctx.config.get("experiment_timeout_seconds", 180)))
-        def resolved_api_credentials(self):
-            return ctx.secrets("OPENAI_API_KEY"), ctx.secrets("OPENAI_BASE_URL")
-        def effective_aux_model(self): return settings.get("model", "deepseek-flash")
-    def runtime(call):
-        return SimpleNamespace(workspace=workspace, config=SDKSettings(), state=None, research_system=None, study_id=None,
-            observe_file=ctx.workspace.write, emit_event=ctx.emit,
-            host=SimpleNamespace(artifacts=ctx.artifacts, models=ctx.models, cancellation=ctx.cancellation,
-                                 identify=lambda actor=None: call.identity))
-    def submit(call, task_id, files, run, test_paths=None, name=""):
-        from ..application.contracts import canonical_run
-        normalized = canonical_run(run, files, workspace, timeout=ctx.config.get("experiment_timeout_seconds", 180))
-        return backend.submit(task_id, str(workspace), files, normalized, actor=call.identity.actor_id, test_paths=test_paths, name=name)
-    def task_create(call, text, name="", seed_dir="", base_experiment=""):
-        kwargs = {}
-        if name: kwargs["name"] = name
-        if seed_dir: kwargs["seed_dir"] = seed_dir
-        if base_experiment: kwargs["base_experiment"] = base_experiment
-        return backend.task(text, **kwargs)
-    exports = [
-        _export(cap, "task", task_create, {"text": STRING, "name": STRING, "seed_dir": STRING, "base_experiment": STRING}, ("text",), RECORD, "code.request"),
-        _export(cap, "submit", submit, {"task_id": STRING, "files": STRINGS, "run": OBJECT, "name": STRING, "test_paths": STRINGS},
-                ("task_id", "files", "run"), SUBMISSION, "code.submit"),
-        _export(cap, "inspect", lambda call, submission_id, file_path="": backend.inspect(submission_id, file_path),
-                {"submission_id": STRING, "file_path": STRING}, ("submission_id",), OBJECT, "code.read"),
-        _export(cap, "instructions", lambda call: backend.system_prompt_section(None, None) or "",
-                {}, output=STRING, permission="code.read"),
-    ]
-    if hasattr(backend, "prepare"):
-        exports.extend((
-            _export(cap, "implement", lambda call, task_id, instruction="": backend.implement(task_id, instruction, ctx=runtime(call)),
-                    {"task_id": STRING, "instruction": STRING}, ("task_id",), OBJECT, "code.request", "coder"),
-            _export(cap, "prepare", lambda call, task_id, run, name="", test_paths=None, data_paths=None: backend.prepare(task_id, run, name=name, test_paths=test_paths, data_paths=data_paths, ctx=runtime(call)),
-                    {"task_id": STRING, "run": OBJECT, "name": STRING, "test_paths": STRINGS, "data_paths": STRINGS}, ("task_id", "run"), SUBMISSION, "code.request", "coder"),
-            _export(cap, "changes", lambda call, task_id, file_path="": backend.changes(task_id, runtime(call), file_path),
-                    {"task_id": STRING, "file_path": STRING}, ("task_id",), OBJECT, "code.read"),
-        ))
-    def resolve(call, ref):
-        return Result(data=backend.inspect(ref.id) if ref.kind == "code_submission" else backend.task_record(ref.id))
-    return Module(CODING, tuple(exports), resolve_handler=resolve)
-
-
-@native_factory(CODING)
-def coding_factory(ctx):
-    """Native file-editing model agent with isolated task sessions."""
-    from .native_coder import NativeModelCoding
-    return _coding_module(ctx, NativeModelCoding(_root(ctx), ctx))
-
-
-@native_factory(CODING)
-def openhands_factory(ctx):
-    from .openhands import OpenHandsCoding
-    return _coding_module(ctx, OpenHandsCoding(_root(ctx), dict(ctx.config)))
 
 
 CONTEXT = Manifest("local.context", provides=(Capability("conversation.context"),))

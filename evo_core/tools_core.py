@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import re
 from typing import Any
 
 from .protocol import HookContext, RunState, ToolDef
@@ -75,7 +76,26 @@ def build_core_tools(state: RunState, ctx: HookContext) -> list[ToolDef]:
     def read_file(file_path: str, offset: int = 0, limit: int = 250) -> str:
         target = sandbox.resolve_path(file_path)
         if not target.is_file():
-            return f"Error: file not found: {file_path}"
+            norm = file_path.strip().lstrip("/").replace("\\", "/")
+            m = re.match(r"^(results/exp_[a-f0-9]+)/outputs/(.+)$", norm)
+            if m:
+                alt = sandbox.resolve_path(f"{m.group(1)}/{m.group(2)}")
+                if alt.is_file():
+                    target = alt
+            if not target.is_file():
+                hint = ""
+                if norm.startswith("outputs/"):
+                    rest = norm.removeprefix("outputs/")
+                    results_root = sandbox.workspace / "results"
+                    if results_root.is_dir():
+                        matches = sorted(
+                            sandbox.rel_path(p)
+                            for p in results_root.glob(f"exp_*/{rest}")
+                            if p.is_file()
+                        )
+                        if matches:
+                            hint = f" (Hint: synchronized experiment outputs live at '{matches[-1]}' without the 'outputs/' prefix.)"
+                return f"Error: file not found: {file_path}{hint}"
         raw = target.read_text(encoding="utf-8", errors="replace").splitlines()
         total = len(raw)
         start = max(0, int(offset))
@@ -123,6 +143,7 @@ def build_core_tools(state: RunState, ctx: HookContext) -> list[ToolDef]:
                 f"Error: old_string matched {count} times in {file_path} (lines {positions}). "
                 "Provide more context or pass replace_all=true."
             )
+        first_idx = src.find(old) if old else 0
         updated = src.replace(old, new) if replace_all else src.replace(old, new, 1)
         if eol == "\r\n":
             updated = updated.replace("\n", "\r\n")
@@ -130,8 +151,15 @@ def build_core_tools(state: RunState, ctx: HookContext) -> list[ToolDef]:
         else:
             target.write_text(updated, encoding="utf-8")
         note_id = ctx.observe_file(sandbox.rel_path(target), updated) if ctx.observe_file else None
-        return f"Updated {sandbox.rel_path(target)} ({count if replace_all else 1} replacement(s))." + (
-            f" Archived note {note_id}" if note_id else ""
+        out_lines = updated.splitlines()
+        line_idx = updated[:max(0, first_idx)].count("\n")
+        lo = max(0, line_idx - 3)
+        hi = min(len(out_lines), line_idx + 4)
+        snippet = "\n".join(f"{k + 1}: {out_lines[k]}" for k in range(lo, hi))
+        return (
+            f"Updated {sandbox.rel_path(target)} ({count if replace_all else 1} replacement(s))."
+            + (f" Archived note {note_id}" if note_id else "")
+            + (f"\nSnippet:\n{snippet}" if snippet else "")
         )
 
     def execute(command: str, timeout: int | None = None, purpose: str | None = None,
@@ -235,16 +263,16 @@ def build_core_tools(state: RunState, ctx: HookContext) -> list[ToolDef]:
             name="execute",
             description=(
                 "Run a shell command in the workspace root (cwd='.'). "
-                "When harness is enabled, declare purpose=setup/test/debug/analysis. "
-                "Formal measurements, calibration and sweeps MUST use submit_experiment. "
-                "Analysis must cite experiment_ids from the ledger; debug is limited to 30s."
+                "When harness is enabled, declare purpose=environment/setup/test/debug/analysis. "
+                "Formal measurements, calibration and sweeps MUST use run_experiment / submit_experiment. "
+                "Debug/environment commands are limited to 60s."
             ),
             parameters={
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "Shell command to execute."},
                     "timeout": {"type": "integer", "description": "Optional timeout in seconds (1-3600)."},
-                    "purpose": {"type": "string", "enum": ["setup", "test", "debug", "analysis", "experiment"]},
+                    "purpose": {"type": "string", "enum": ["environment", "setup", "test", "debug", "analysis", "experiment"]},
                     "experiment_ids": {"type": "array", "items": {"type": "string"}, "description": "Completed ledger experiments used by analysis."},
                 },
                 "required": ["command"],

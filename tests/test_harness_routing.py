@@ -61,12 +61,11 @@ def submit(tools, key="calibration"):
 
 def test_harness_routes_formal_work_and_preserves_setup(runtime):
     kernel, plugin, state, ctx, tools = runtime
-    assert "run_in_background" not in tools
-    for args in ({"command": "python -m src.calibrate"},
-                 {"command": "python -m src.calibrate", "purpose": "experiment"},
-                 {"command": "print(1)", "purpose": "analysis"}):
+    for args in ({"command": "python -m src.calibrate", "purpose": "experiment"},
+                 {"command": "print(1)", "purpose": "analysis", "experiment_ids": ["unknown"]}):
         assert plugin.before_tool_call(state, "execute", args, ctx).action == "block"
     assert plugin.before_tool_call(state, "execute", {"command": "python --version", "purpose": "setup"}, ctx).action == "allow"
+    assert plugin.before_tool_call(state, "execute", {"command": "python -c 'print(1)'", "purpose": "analysis"}, ctx).action == "allow"
     assert plugin.before_tool_call(state, "run_in_background", {"command": "anything"}, ctx).action == "block"
     debug = {"command": "python -c 'print(1)'", "purpose": "debug"}
     assert plugin.before_tool_call(state, "execute", debug, ctx).action == "allow"
@@ -113,12 +112,12 @@ def test_shell_edits_invalidate_snapshot_and_fake_sanity_does_not_unlock(runtime
     gate.before_run(state, ctx)
     gate.after_tool_call(state, "execute", {"command": "echo sanity", "purpose": "test"},
                          "sanity\n[Command succeeded]", ctx)
-    assert gate.before_tool_call(state, "submit_experiment", {}, ctx).action == "block"
+    assert gate.before_tool_call(state, "run_in_background", {"command": "python src/run.py"}, ctx).action == "block"
     gate.after_tool_call(state, "execute", {"command": "python -m pytest", "purpose": "test"},
                          "16 passed in 0.1s\n[Command succeeded]", ctx)
-    assert gate.before_tool_call(state, "submit_experiment", {}, ctx).action == "allow"
+    assert gate.before_tool_call(state, "run_in_background", {"command": "python src/run.py"}, ctx).action == "allow"
     (ctx.workspace / "src/value.py").write_text("VALUE = 2", encoding="utf-8")
-    assert gate.before_tool_call(state, "submit_experiment", {}, ctx).action == "block"
+    assert gate.before_tool_call(state, "run_in_background", {"command": "python src/run.py"}, ctx).action == "block"
 
 
 def test_direction_change_during_model_call_blocks_obsolete_tool_batch(runtime):
@@ -190,27 +189,17 @@ def test_experiments_and_delivery_need_no_stages_sources_summaries_or_decisions(
     assert not any("Checkpoint" in n or "before the next" in n for n in state.pending_notices)
 
 
-def test_submit_experiment_routes_results_paths_into_input_jobs_with_approved_code(tmp_path):
+def test_submit_experiment_routes_results_paths_into_input_jobs(tmp_path):
     from evo_core.harness_server import HarnessSession
 
     cfg = CoreConfig(
         workspace=str(tmp_path / "ws"),
         run_dir=str(tmp_path / "meta"),
-        modules={
-            "coding": {
-                "enabled": True,
-                "factory": "evo_core.modules.local:coding_factory",
-                "options": {"require_review": True},
-            },
-            "experiments": {"enabled": True},
-        },
     )
-    session = HarnessSession(cfg, "Approved code reads upstream results")
+    session = HarnessSession(cfg, "Single-agent reads upstream results")
     try:
         ws = Path(cfg.workspace)
         (ws / "src").mkdir(parents=True, exist_ok=True)
-        (ws / "tests").mkdir(parents=True, exist_ok=True)
-        (ws / "tests" / "test_unit.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
         (ws / "src" / "gen.py").write_text(
             "import json\nfrom pathlib import Path\n"
             "Path('outputs').mkdir(exist_ok=True)\n"
@@ -224,37 +213,16 @@ def test_submit_experiment_routes_results_paths_into_input_jobs_with_approved_co
             "Path('outputs/checks.json').write_text(json.dumps({'checks': [{'name': 'ok', 'passed': True}]}))\n",
             encoding="utf-8",
         )
-        t_gen = session.invoke("create_coding_task", {"text": "Write generator"}).data
-        sub_gen = session.kernel.execute_tool_with_hooks(
-            session.state,
-            session.ctx,
-            session.tools,
-            "submit_code",
-            {
-                "task_id": t_gen["id"],
-                "files": ["src/gen.py", "src/check_gen.py", "tests/test_unit.py"],
-                "run": {
-                    "purpose": "Generate series",
-                    "entrypoint": "src/gen.py",
-                    "protocol": "p1",
-                    "data_version": "d1",
-                    "check_entrypoint": "src/check_gen.py",
-                    "check_runner": "checks_json",
-                },
-            },
-            actor="subagent:coder",
-            return_result=True,
-        ).data
-        assert session.invoke("test_code_submission", {"submission_id": sub_gen["id"]}).data["passed"]
-        session.invoke("review_code_submission", {"submission_id": sub_gen["id"], "approved": True, "notes": "ok"})
         up = session.invoke(
             "submit_experiment",
             {
                 "purpose": "Generate series",
                 "entrypoint": "src/gen.py",
+                "files": ["src/gen.py", "src/check_gen.py"],
+                "check_entrypoint": "src/check_gen.py",
+                "check_runner": "checks_json",
                 "protocol": "p1",
                 "data_version": "d1",
-                "code_submission_id": sub_gen["id"],
                 "wait": True,
             },
         ).data
@@ -268,27 +236,6 @@ def test_submit_experiment_routes_results_paths_into_input_jobs_with_approved_co
             "Path('outputs/metrics.json').write_text(json.dumps({'total': sum(data['vals'])}), encoding='utf-8')\n",
             encoding="utf-8",
         )
-        t_ana = session.invoke("create_coding_task", {"text": "Write analyzer"}).data
-        sub_ana = session.kernel.execute_tool_with_hooks(
-            session.state,
-            session.ctx,
-            session.tools,
-            "submit_code",
-            {
-                "task_id": t_ana["id"],
-                "files": ["src/analyze.py", "tests/test_unit.py"],
-                "run": {
-                    "purpose": "Analyze upstream",
-                    "entrypoint": "src/analyze.py",
-                    "protocol": "p2",
-                    "data_version": "d1",
-                },
-            },
-            actor="subagent:coder",
-            return_result=True,
-        ).data
-        assert session.invoke("test_code_submission", {"submission_id": sub_ana["id"]}).data["passed"]
-        session.invoke("review_code_submission", {"submission_id": sub_ana["id"], "approved": True, "notes": "ok"})
         down = session.invoke(
             "submit_experiment",
             {
@@ -296,15 +243,14 @@ def test_submit_experiment_routes_results_paths_into_input_jobs_with_approved_co
                 "entrypoint": "src/analyze.py",
                 "protocol": "p2",
                 "data_version": "d1",
-                "files": ["src/analyze.py", "tests/test_unit.py", f"results/{up['job_id']}/series.json"],
-                "code_submission_id": sub_ana["id"],
+                "files": ["src/analyze.py", f"results/{up['job_id']}/series.json"],
                 "wait": True,
             },
         ).data
         assert down["status"] == "succeeded", down
         assert down["metrics"] == {"total": 6}
 
-        # Omitting source files and passing only results/<job_id>/... falls back to approved submission files.
+        # Omitting source files and passing only results/<job_id>/... falls back to src/*.py files.
         down2_res = session.invoke(
             "submit_experiment",
             {
@@ -313,7 +259,6 @@ def test_submit_experiment_routes_results_paths_into_input_jobs_with_approved_co
                 "protocol": "p2",
                 "data_version": "d1",
                 "files": [f"results/{up['job_id']}/series.json"],
-                "code_submission_id": sub_ana["id"],
                 "wait": True,
             },
         )

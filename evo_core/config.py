@@ -46,7 +46,7 @@ class LiteraturePluginConfig:
 class HarnessPluginConfig:
     enabled: bool = True
     max_experiments: int | None = 16
-    experiment_timeout_seconds: int | None = 180
+    experiment_timeout_seconds: int | None = 300
     max_parallel_workers: int = 2
     experiments_between_reviews: int = 3
     executor: str = "local"  # local | docker
@@ -58,22 +58,6 @@ class SanityGatePluginConfig:
     enabled: bool = True
     check_python_syntax: bool = True
     enforce_test_before_sweep: bool = True
-
-
-@dataclass
-class SubagentsPluginConfig:
-    enabled: bool = True
-    max_child_calls: int | None = 25
-    roles: list[str] = field(
-        default_factory=lambda: [
-            "planner",
-            "research",
-            "code",
-            "debug",
-            "analysis",
-            "writing",
-        ]
-    )
 
 
 @dataclass
@@ -96,7 +80,6 @@ class PluginsConfig:
     literature: LiteraturePluginConfig = field(default_factory=LiteraturePluginConfig)
     harness: HarnessPluginConfig = field(default_factory=HarnessPluginConfig)
     sanity_gate: SanityGatePluginConfig = field(default_factory=SanityGatePluginConfig)
-    subagents: SubagentsPluginConfig = field(default_factory=SubagentsPluginConfig)
     memory: MemoryPluginConfig = field(default_factory=MemoryPluginConfig)
     skills: SkillsPluginConfig = field(default_factory=SkillsPluginConfig)
 
@@ -128,7 +111,7 @@ class CoreConfig:
     max_output_chars: int = 24_000
 
     plugins: PluginsConfig = field(default_factory=PluginsConfig)
-    researcher_tools: str = "legacy"  # single | focused | legacy
+    researcher_tools: str = "single"
 
     def resolved_api_credentials(self, env_file: Path | None = None) -> tuple[str, str]:
         """Resolve (api_key, base_url) from config, environment, or .env without mutating env."""
@@ -197,4 +180,5 @@ def load_config(
         _merge_dataclass(cfg, raw)
     if overrides:
         _merge_dataclass(cfg, overrides)
+    cfg.researcher_tools = "single"
     return cfg

@@ -32,9 +32,11 @@ class EngineeringRuns:
                       logs=logs, outputs=outputs)
         if record["status"] != "succeeded":
             stderr = (root / "stderr.log").read_bytes()[-8000:].decode("utf-8", errors="replace")
+            stdout = (root / "stdout.log").read_bytes()[-4000:].decode("utf-8", errors="replace")
             record["failure"] = failure_feedback(
                 stderr, error=record.get("error", ""), python=self.python, cwd=str(workspace),
                 files=manifest, logs=logs, returncode=record.get("returncode"),
+                stdout=stdout, source_root=self.ctx.workspace,
             )
         self.save(root, record)
         self.ctx.emit_event("diagnostic_finished", diagnostic_id=record["id"], status=record["status"])
@@ -46,32 +48,57 @@ class EngineeringRuns:
             os.replace(temporary, root / "record.json")
 
     def wait_for(self, run_ids, timeout_seconds=120):
-        deadline = time.monotonic() + max(0, min(600, int(timeout_seconds)))
+        deadline = time.monotonic() + max(0, min(1800, int(timeout_seconds)))
         targets = [rid.removeprefix("diagnostic:") for rid in run_ids]
         while True:
-            records = [self.read(rid) for rid in targets]
+            records = [self.read(rid, _wait_running=False) for rid in targets]
             if not any(r.get("status") == "running" for r in records) or time.monotonic() >= deadline:
                 return records
             time.sleep(0.05)
 
-    def run(self, purpose, entrypoint, files=None, args=None, timeout_seconds=30, kind="debug", wait=True):
-        if not purpose.strip() or not entrypoint.endswith(".py"):
-            raise ValueError("A diagnostic needs a purpose and a Python entry point")
+    def run(self, purpose, entrypoint="", files=None, args=None, timeout_seconds=60, kind="debug", wait=True, code=""):
+        if not purpose.strip():
+            raise ValueError("A diagnostic needs a purpose")
         if kind not in {"environment", "setup", "test", "debug", "analysis"}:
             raise ValueError("Unsupported diagnostic kind")
-        entrypoint = relative_path(entrypoint).as_posix()
-        selected = tuple(dict.fromkeys([entrypoint, *(files or [])]))
-        for name in selected:
-            # Match the workspace boundary for agent-authored files.
-            path = self.ctx.sandbox.resolve_path(name)
-            if not path.is_file():
-                raise ValueError(f"Missing diagnostic input: {name}")
-        manifest = self.artifacts.freeze(self.ctx.workspace, selected)
+        inline_code = str(code or "")
+        if not inline_code.strip() and not str(entrypoint or "").strip():
+            raise ValueError("Provide a Python entrypoint or inline code")
+        if str(entrypoint or "").strip():
+            entrypoint = relative_path(entrypoint).as_posix()
+            if not entrypoint.endswith(".py"):
+                raise ValueError("Diagnostic entrypoint must be a .py file")
+        else:
+            entrypoint = "_inline_diag.py"
+
+        if inline_code.strip():
+            selected = tuple(dict.fromkeys(files or []))
+            for name in selected:
+                path = self.ctx.sandbox.resolve_path(name)
+                if not path.is_file():
+                    raise ValueError(f"Missing diagnostic input: {name}")
+            manifest = self.artifacts.freeze(self.ctx.workspace, selected) if selected else {}
+        else:
+            selected = tuple(dict.fromkeys([entrypoint, *(files or [])]))
+            for name in selected:
+                # Match the workspace boundary for agent-authored files.
+                path = self.ctx.sandbox.resolve_path(name)
+                if not path.is_file():
+                    raise ValueError(f"Missing diagnostic input: {name}")
+            manifest = self.artifacts.freeze(self.ctx.workspace, selected)
+
         run_id = self.run_id(self.ctx.tool_request_key)
         root = self.root / run_id
         root.mkdir(parents=True)
         workspace = root / "workspace"
-        self.artifacts.materialize(manifest, workspace)
+        if manifest:
+            self.artifacts.materialize(manifest, workspace)
+        else:
+            workspace.mkdir(parents=True, exist_ok=True)
+        if inline_code.strip():
+            inline_target = workspace / relative_path(entrypoint)
+            inline_target.parent.mkdir(parents=True, exist_ok=True)
+            inline_target.write_text(inline_code, encoding="utf-8")
         command = [self.python, entrypoint, *(args or [])]
         max_timeout = 600 if kind in {"setup", "analysis"} else 300
         timeout = min(max(1, timeout_seconds), max_timeout)
@@ -138,7 +165,7 @@ class EngineeringRuns:
                 "study_id": self.ctx.study_id,
                 "timeout_seconds": timeout,
                 "reference": f"diagnostic:{run_id}",
-                "note": "Running in background; poll status with read_evidence(reference='diagnostic:" + run_id + "').",
+                "note": f"Running in background; wait for completion with wait_for_evidence(experiments=['diagnostic:{run_id}'], wait_seconds=120).",
             }
 
         _await_and_finalize()
@@ -157,7 +184,7 @@ class EngineeringRuns:
             fh.seek(max(0, path.stat().st_size - 800))
             return fh.read().decode("utf-8", errors="replace")
 
-    def read(self, run_id, file_path="", offset=0, max_chars=2000):
+    def read(self, run_id, file_path="", offset=0, max_chars=2000, *, _wait_running=True):
         if not re.fullmatch("diag_[a-f0-9]{12}", run_id):
             raise ValueError("Invalid diagnostic reference")
         root = self.root / run_id
@@ -166,11 +193,21 @@ class EngineeringRuns:
         if record["study_id"] != self.ctx.study_id:
             raise ValueError("Diagnostic belongs to another study")
         if not file_path:
+            if _wait_running and record["status"] == "running":
+                deadline = time.monotonic() + 1.5
+                while record["status"] == "running" and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                    with self._io_lock:
+                        record = json.loads((root / "record.json").read_text(encoding="utf-8"))
             if record["status"] in {"failed", "timed_out"} and "failure" not in record:
                 record["failure"] = self.failure(record)
             if record["status"] == "running":
                 record["stdout_tail"] = self.tail(root / "stdout.log") if (root / "stdout.log").is_file() else ""
                 record["stderr_tail"] = self.tail(root / "stderr.log") if (root / "stderr.log").is_file() else ""
+                record["hint"] = (
+                    f"Still running; call wait_for_evidence(experiments=['diagnostic:{run_id}'], wait_seconds=120) "
+                    "instead of polling read_evidence."
+                )
             return record
         if file_path in record.get("logs", {}):
             data = self.artifacts.read(record["logs"][file_path].removeprefix("artifact:"))
@@ -221,4 +258,5 @@ class EngineeringRuns:
         return failure_feedback(stderr, error=record.get("error", ""),
                                 python=command[0] if command else self.python,
                                 cwd=str(workspace), files=record.get("manifest", {}), logs=logs,
-                                returncode=record.get("returncode"))
+                                returncode=record.get("returncode"),
+                                source_root=self.ctx.workspace)

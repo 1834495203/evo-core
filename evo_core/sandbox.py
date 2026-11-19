@@ -207,8 +207,6 @@ class WorkspaceSandbox:
     ) -> None:
         self.workspace = Path(workspace).resolve()
         self.workspace.mkdir(parents=True, exist_ok=True)
-        (self.workspace / "researcher").mkdir(parents=True, exist_ok=True)
-        (self.workspace / "coder").mkdir(parents=True, exist_ok=True)
         self.run_dir = Path(run_dir).resolve() if run_dir else (self.workspace / ".evo_run")
         self.logs_dir = self.run_dir / "tool_logs"
         self.logs_dir.mkdir(parents=True, exist_ok=True)

@@ -76,7 +76,7 @@ class ContextCompactorPlugin(BasePlugin):
         if last.get("role") != "tool":
             return
         content = str(last.get("content") or "")
-        if ctx.config.researcher_tools == "single" and ctx.research_system:
+        if ctx.research_system:
             if len(content) > 4000:
                 reference = self._archive(ctx, content)
                 last["content"] = (f"{content[:1150]}\n…\n{content[-550:]}\n"
@@ -113,7 +113,7 @@ class ContextCompactorPlugin(BasePlugin):
         messages: list[dict[str, Any]],
         ctx: HookContext,
     ) -> list[dict[str, Any]]:
-        if ctx.config.researcher_tools == "single" and ctx.research_system:
+        if ctx.research_system:
             return self._single_context(state, messages, ctx)
         scope = ctx.llm_client.scope("compactor:researcher") if hasattr(ctx.llm_client, "scope") else nullcontext()
         with scope:
@@ -155,7 +155,7 @@ class ContextCompactorPlugin(BasePlugin):
 
     def _clear_old_output(self, state, ctx, *, min_savings_tokens: int = 0):
         keep = max(0, ctx.config.plugins.compactor.keep_recent_tools)
-        protected = {"record_note", "run_experiment", "verify_experiment"}
+        protected = {"record_note", "run_experiment", "verify_experiment", "wait_for_evidence"}
         indices = [i for i, msg in enumerate(state.messages)
                    if msg["role"] == "tool" and msg.get("name") not in protected]
         eligible = []
