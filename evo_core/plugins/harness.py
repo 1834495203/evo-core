@@ -102,23 +102,43 @@ class ResearchHarnessPlugin(BasePlugin):
         ctx.study_id = state.study_id
         from ..application.projections import projections
         projections(ctx).replay(ctx)
+        from ..application.targets import configured_targets, format_environment_summary, get_ssh_manager
+
         self._py_exe = _resolve_science_python(ctx)
         if system.modules is not None and system.modules.has_capability("experiment.execution"):
             try:
                 env_info = system.harness.environment_info(python_executable=self._py_exe)
-                pkgs = env_info.get("packages") or {}
-                avail = [f"{k}=={v['version']}" if v.get("version") else k for k, v in pkgs.items() if v.get("available")]
-                missing = [k for k, v in pkgs.items() if not v.get("available")]
-                state.metadata["execution_environment_summary"] = (
-                    f"Worker Python ({env_info.get('executable')}): "
-                    f"available=[{', '.join(avail) or 'none'}]; missing=[{', '.join(missing) or 'none'}]"
-                )
             except Exception:
-                pass
+                env_info = {"executable": self._py_exe, "packages": {}}
+            state.metadata["execution_environment_summary"] = format_environment_summary(ctx, env_info)
+
+        ssh_mgr = get_ssh_manager(ctx)
+        _, configured_t = configured_targets(ctx)
+        for tname, tcfg in configured_t.items():
+            if tcfg.kind != "ssh":
+                continue
+            for ds_name, rpath in (tcfg.datasets or {}).items():
+                try:
+                    probed = ssh_mgr.probe_remote_dataset(tname, rpath) if ssh_mgr is not None else {}
+                    system.datasets.register_remote(
+                        probed.get("remote_path") or rpath,
+                        target=tname,
+                        name=ds_name,
+                        sha256_hex=probed.get("sha256", ""),
+                        size_bytes=int(probed.get("size_bytes", 0)),
+                        file_count=int(probed.get("file_count", 1)),
+                    )
+                except Exception:
+                    try:
+                        system.datasets.register_remote(rpath, target=tname, name=ds_name)
+                    except Exception:
+                        pass
+
         self._pool = system.worker_pool(
             max_workers=hcfg.max_parallel_workers,
             executor=hcfg.executor,
             python_executable=self._py_exe,
+            max_archive_bytes=getattr(hcfg, "max_archive_bytes", 40_000_000),
         )
         self._sync_execution_control(state, ctx)
         self._futures.clear()
@@ -192,12 +212,20 @@ class ResearchHarnessPlugin(BasePlugin):
             },
         }
         secret = getattr(ctx.llm_client, "api_key", None)
-        text = redact_secret(json.dumps(payload, ensure_ascii=False, indent=2, default=str), secret)
+        secrets = ctx.config.secrets_to_redact(secret) if hasattr(ctx.config, "secrets_to_redact") else secret
+        text = redact_secret(json.dumps(payload, ensure_ascii=False, indent=2, default=str), secrets)
         snap_file = ctx.run_dir / "live_snapshot.json"
         temporary = ctx.run_dir / f".live-{uuid4().hex[:8]}.tmp"
         try:
             temporary.write_text(text, encoding="utf-8")
-            os.replace(temporary, snap_file)
+            for attempt in range(5):
+                try:
+                    os.replace(temporary, snap_file)
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
         finally:
             temporary.unlink(missing_ok=True)
 
@@ -359,13 +387,12 @@ class ResearchHarnessPlugin(BasePlugin):
 
         def submit_experiment(
             purpose: str,
-            entrypoint: str,
-            protocol: str,
-            data_version: str,
+            entrypoint: str = "",
+            protocol: str = "",
+            data_version: str = "",
             files: list[str] | None = None,
             args: list[str] | None = None,
             seed: int | None = None,
-            timeout_seconds: int | None = None,
             check_entrypoint: str | None = None,
             parent_id: str | None = None,
             request_key: str = "",
@@ -376,6 +403,8 @@ class ResearchHarnessPlugin(BasePlugin):
             input_jobs: list[str] | None = None,
             datasets: list[str] | None = None,
             name: str | None = None,
+            target: str | None = None,
+            command: list[str] | None = None,
         ) -> str:
             from ..application.execution import ResearchExecution
             spec, job = ResearchExecution(ctx).submit(
@@ -386,7 +415,7 @@ class ResearchHarnessPlugin(BasePlugin):
                 files=files,
                 args=args,
                 seed=seed,
-                timeout_seconds=timeout_seconds,
+                timeout_seconds=None,
                 check_entrypoint=check_entrypoint,
                 parent_id=parent_id,
                 request_key=request_key,
@@ -397,6 +426,8 @@ class ResearchHarnessPlugin(BasePlugin):
                 input_jobs=input_jobs,
                 datasets=datasets,
                 name=name,
+                target=target,
+                command=command,
             )
             system, study_id = _require_system()
             if isinstance(ctx.state, RunState):
@@ -407,12 +438,12 @@ class ResearchHarnessPlugin(BasePlugin):
                     max_workers=ctx.config.plugins.harness.max_parallel_workers,
                     executor=ctx.config.plugins.harness.executor,
                     python_executable=self._py_exe,
+                    max_archive_bytes=getattr(ctx.config.plugins.harness, "max_archive_bytes", 40_000_000),
                 )
             fut = self._pool.submit_async(study_id)
             self._futures[job.id] = fut
 
             if wait:
-                deadline = time.monotonic() + spec.timeout_seconds + 15.0 if spec.timeout_seconds is not None else None
                 def ready(job):
                     return job.status in {"succeeded", "failed", "superseded"} and not (
                         job.status == "succeeded" and spec.check_entrypoint and not job.checks)
@@ -422,12 +453,12 @@ class ResearchHarnessPlugin(BasePlugin):
                         job = cur
                         break
                     if fut.done():
-                        fut.result()  # Surface a worker crash even when no experiment timeout is configured.
+                        fut.result()  # Surface a worker crash even with no execution timeout.
                         job = system.harness.get(job.id)
                         if ready(job):
                             break
                     self._consume_commands(ctx.state, ctx)
-                    if ctx.state.metadata.get("user_pause_requested") or (deadline is not None and time.monotonic() >= deadline):
+                    if ctx.state.metadata.get("user_pause_requested"):
                         job = system.harness.get(job.id)
                         break
                     time.sleep(0.05)
@@ -483,15 +514,12 @@ class ResearchHarnessPlugin(BasePlugin):
             check_entrypoint: str,
             files: list[str] | None = None,
             args: list[str] | None = None,
-            timeout_seconds: int | None = None,
             check_runner: str | None = None,
         ) -> str:
             system, study_id = _require_system()
             job_id = resolve_experiment(job_id).id
             clean_check = _rel_posix(check_entrypoint)
             clean_files = tuple(_rel_posix(f) for f in (files or []) if _rel_posix(f))
-            eff_timeout = (timeout_seconds if timeout_seconds is not None
-                           else ctx.config.plugins.harness.experiment_timeout_seconds)
             if hasattr(system.harness, "verify"):
                 updated = system.harness.verify(
                     job_id,
@@ -499,7 +527,7 @@ class ResearchHarnessPlugin(BasePlugin):
                     source_dir=ctx.workspace,
                     files=clean_files,
                     args=tuple(str(a) for a in (args or [])),
-                    timeout_seconds=eff_timeout,
+                    timeout_seconds=None,
                     python_executable=self._py_exe,
                     runner=check_runner,
                 )
@@ -511,7 +539,7 @@ class ResearchHarnessPlugin(BasePlugin):
                     source_dir=ctx.workspace,
                     files=clean_files,
                     args=tuple(str(a) for a in (args or [])),
-                    timeout_seconds=eff_timeout,
+                    timeout_seconds=None,
                     runner=check_runner,
                 )
             rel = ""
@@ -584,6 +612,9 @@ class ResearchHarnessPlugin(BasePlugin):
                             stderr_tail = text
                     except Exception:
                         pass
+            if job.status == "running" and not stdout_tail and not stderr_tail:
+                from ..application.targets import live_job_tails
+                stdout_tail, stderr_tail = live_job_tails(ctx, job)
 
             notes = [r for r in system.store.snapshot(study_id)["records"] if job.id in r.get("refs", ())]
             if system.modules.has_capability("notes.store"):
@@ -620,8 +651,35 @@ class ResearchHarnessPlugin(BasePlugin):
             }
             return json.dumps(payload, ensure_ascii=False, indent=2)
 
-        def register_experiment_dataset(path: str, name: str = "", version: str = "", mount_path: str = "") -> str:
+        def register_experiment_dataset(
+            path: str,
+            name: str = "",
+            version: str = "",
+            mount_path: str = "",
+            target: str | None = None,
+        ) -> str:
+            from ..application.targets import get_ssh_manager, resolve_target
+
             system, _ = _require_system()
+            target_name, tcfg = resolve_target(ctx, target)
+            if tcfg.kind == "ssh":
+                ssh_mgr = get_ssh_manager(ctx)
+                if ssh_mgr is None:
+                    raise ValueError(f"SSH target '{target_name}' could not be initialized")
+                probed = ssh_mgr.probe_remote_dataset(target_name, path)
+                record = system.datasets.register_remote(
+                    probed["remote_path"],
+                    target=target_name,
+                    name=name,
+                    version=version,
+                    mount_path=mount_path,
+                    sha256_hex=probed["sha256"],
+                    size_bytes=probed["size_bytes"],
+                    file_count=probed["file_count"],
+                )
+                keys = ("id", "name", "version", "kind", "target", "location", "remote_path", "mount_path", "sha256", "size_bytes", "file_count")
+                return json.dumps({k: record[k] for k in keys if k in record}, ensure_ascii=False, indent=2)
+
             rel = _rel_posix(path)
             ws_root = ctx.workspace.resolve()
             cand = (ws_root / rel).resolve()
@@ -632,18 +690,21 @@ class ResearchHarnessPlugin(BasePlugin):
                 rel if (rel == "data" or rel.startswith("data/")) else f"data/{candidate.name}"
             )
             record = system.datasets.register(candidate, name=name, version=version, mount_path=eff_mount)
-            return json.dumps(
-                {k: record[k] for k in ("id", "name", "version", "kind", "mount_path", "sha256", "size_bytes", "file_count")},
-                ensure_ascii=False,
-                indent=2,
-            )
+            out = {k: record[k] for k in ("id", "name", "version", "kind", "mount_path", "sha256", "size_bytes", "file_count")}
+            out["target"] = record.get("target", "local")
+            out["location"] = record.get("location", "local")
+            return json.dumps(out, ensure_ascii=False, indent=2)
 
         def list_experiment_datasets() -> str:
             system, _ = _require_system()
-            items = [
-                {k: r[k] for k in ("id", "name", "version", "kind", "mount_path", "sha256", "size_bytes", "file_count")}
-                for r in system.datasets.list()
-            ]
+            items = []
+            for r in system.datasets.list():
+                item = {k: r[k] for k in ("id", "name", "version", "kind", "mount_path", "sha256", "size_bytes", "file_count")}
+                item["target"] = r.get("target", "local")
+                item["location"] = r.get("location", "local")
+                if r.get("remote_path"):
+                    item["remote_path"] = r["remote_path"]
+                items.append(item)
             return json.dumps(items, ensure_ascii=False, indent=2)
 
         def get_research_status() -> str:
@@ -708,13 +769,12 @@ class ResearchHarnessPlugin(BasePlugin):
                     "type": "object",
                     "properties": {
                         "purpose": {"type": "string"},
-                        "entrypoint": {"type": "string", "description": "Relative .py entrypoint inside workspace."},
-                        "files": {"type": "array", "items": {"type": "string"}, "description": "Source/data files to freeze."},
+                        "entrypoint": {"type": "string", "description": "Relative entrypoint inside workspace."},
+                        "files": {"type": "array", "items": {"type": "string"}, "description": "Source/data files, directories, or globs to freeze."},
                         "protocol": {"type": "string", "description": "Evaluation protocol version/identifier."},
                         "data_version": {"type": "string", "description": "Dataset/generator version identifier."},
                         "args": {"type": "array", "items": {"type": "string"}},
                         "seed": {"type": "integer"},
-                        "timeout_seconds": {"type": ["integer", "null"]},
                         "check_entrypoint": {"type": "string", "description": "Optional pytest test file or checks.json verification script."},
                         "check_runner": {"type": "string", "enum": ["auto", "pytest", "checks_json"]},
                         "parent_id": {"type": "string"},
@@ -725,8 +785,10 @@ class ResearchHarnessPlugin(BasePlugin):
                         "name": {"type": "string", "description": "Your descriptive experiment name, unique within this study; use it to query results and reference this experiment. Chinese names are supported."},
                         "input_jobs": {"type": "array", "items": {"type": "string"}, "description": "Completed experiment names or IDs whose archived outputs/results should be mounted into inputs/<job_id>/ and results/<job_id>/."},
                         "datasets": {"type": "array", "items": {"type": "string"}, "description": "Registered dataset names/IDs or workspace data file/dir paths to mount with SHA-256 verification without hitting the 40 MB code snapshot cap."},
+                        "target": {"type": "string", "description": "Optional execution target name (default: configured default_target, e.g. 'local' or an SSH target name)."},
+                        "command": {"type": "array", "items": {"type": "string"}, "description": "Optional explicit command argv (e.g. ['bash', 'run.sh'] or ['{python}', '-m', 'pkg']) for non-Python or custom launches."},
                     },
-                    "required": ["purpose", "entrypoint", "protocol", "data_version"],
+                    "required": ["purpose", "protocol", "data_version"],
                 },
                 handler=submit_experiment,
             ),
@@ -756,7 +818,6 @@ class ResearchHarnessPlugin(BasePlugin):
                         "check_runner": {"type": "string", "enum": ["auto", "pytest", "checks_json"]},
                         "files": {"type": "array", "items": {"type": "string"}},
                         "args": {"type": "array", "items": {"type": "string"}},
-                        "timeout_seconds": {"type": "integer"},
                     },
                     "required": ["job_id", "check_entrypoint"],
                 },
@@ -777,14 +838,15 @@ class ResearchHarnessPlugin(BasePlugin):
             ),
             ToolDef(
                 name="register_experiment_dataset",
-                description="Register a real dataset file or directory (>2 MB or binary assets) with version and SHA-256 checksum so formal experiments mount it cleanly outside the 40 MB code snapshot limit.",
+                description="Register a real dataset or static asset file/directory (e.g., >2 MB datasets, pretrained weights, reference statistics, or binary assets) with version and SHA-256 checksum so formal experiments mount it cleanly outside the 40 MB code snapshot limit.",
                 parameters={
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string", "description": "Relative path to a file or directory under the workspace (including researcher/ or coder/)."},
+                        "path": {"type": "string", "description": "Relative path under workspace (for local) or remote path (when target is an SSH target)."},
                         "name": {"type": "string", "description": "Optional short dataset name for reuse in submit_experiment(datasets=[...])."},
                         "version": {"type": "string", "description": "Optional dataset version label."},
                         "mount_path": {"type": "string", "description": "Optional relative mount path inside the experiment workspace (defaults to data/<filename>)."},
+                        "target": {"type": "string", "description": "Optional execution target name (if an SSH target, path is probed remotely without downloading locally)."},
                     },
                     "required": ["path"],
                 },
@@ -845,12 +907,6 @@ class ResearchHarnessPlugin(BasePlugin):
             purpose = arguments.get("purpose") or "debug"
             if purpose not in {"environment", "setup", "test", "debug", "analysis"}:
                 reason = "Declare purpose=environment/setup/test/debug/analysis. Measurements, pilots, calibration and sweeps must use run_experiment / submit_experiment."
-            elif purpose in {"debug", "environment"}:
-                req_timeout = int(arguments.get("timeout") or 30)
-                if req_timeout > 60:
-                    reason = "Debug/environment commands are limited to 60 seconds; submit longer/reportable experiments through the harness."
-                else:
-                    arguments["timeout"] = req_timeout
             elif purpose == "analysis" and arguments.get("experiment_ids"):
                 refs = ctx.research_system.store.resolve_experiment_refs(ctx.study_id, arguments.get("experiment_ids") or [])
                 jobs = {j["id"]: j for j in ctx.research_system.queries.snapshot(ctx.study_id)["jobs"]}
@@ -988,6 +1044,11 @@ class ResearchHarnessPlugin(BasePlugin):
                 self._pool.shutdown()
             except Exception:
                 pass
+        try:
+            from ..application.targets import close_ssh_manager
+            close_ssh_manager(ctx)
+        except Exception:
+            pass
         system: ResearchSystem | None = ctx.research_system
         study_id = ctx.study_id
         if system is not None and study_id:

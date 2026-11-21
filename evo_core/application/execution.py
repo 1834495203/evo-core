@@ -11,8 +11,74 @@ from typing import Any
 from ..runtime.contracts import Result, plain
 from ..system.domain import ExperimentSpec, experiment_name
 from ..system.storage.datasets import merge_data_assets, partition_code_and_data
+from .targets import resolve_target
 
 _AUTHORIZED = ContextVar("evo_authorized_execution", default=None)
+_SKIP_EXPAND_DIRS = frozenset({
+    "__pycache__",
+    ".git",
+    ".venv",
+    "venv",
+    "outputs",
+    "results",
+    ".evo_run",
+    ".research_modules",
+    ".runtime",
+    ".pytest_tmp",
+})
+
+
+def _expand_workspace_files(workspace: Path, entries: list[str] | tuple[str, ...]) -> list[str]:
+    """Expand directories and glob patterns into deterministic workspace-relative POSIX paths."""
+    root = Path(workspace).resolve()
+    input_ref_re = re.compile(r"^(?:results|inputs)/(exp_[a-f0-9]+)(?:/.*)?$")
+    expanded: list[str] = []
+
+    def _safe_rel(path: Path) -> str | None:
+        if path.is_symlink() or not path.is_file():
+            return None
+        try:
+            resolved = path.resolve()
+            rel_path = resolved.relative_to(root)
+        except ValueError:
+            return None
+        if any(part in _SKIP_EXPAND_DIRS for part in rel_path.parts):
+            return None
+        if resolved.suffix in {".pyc", ".pyo"}:
+            return None
+        return rel_path.as_posix()
+
+    for raw in entries:
+        cf = _rel_posix(str(raw))
+        if not cf:
+            continue
+        if input_ref_re.match(cf):
+            expanded.append(cf)
+            continue
+        if any(ch in cf for ch in ("*", "?", "[")):
+            matches = sorted(root.glob(cf))
+            added = False
+            for match in matches:
+                rel = _safe_rel(match)
+                if rel:
+                    expanded.append(rel)
+                    added = True
+            if not added:
+                expanded.append(cf)
+            continue
+        candidate = root / cf
+        try:
+            is_dir = candidate.is_dir() and not candidate.is_symlink() and candidate.resolve().is_relative_to(root)
+        except OSError:
+            is_dir = False
+        if is_dir:
+            for item in sorted(candidate.rglob("*")):
+                rel = _safe_rel(item)
+                if rel:
+                    expanded.append(rel)
+        else:
+            expanded.append(cf)
+    return list(dict.fromkeys(expanded))
 
 
 @contextmanager
@@ -50,9 +116,9 @@ class ResearchExecution:
 
     def submit(self,
         purpose: str,
-        entrypoint: str,
-        protocol: str,
-        data_version: str,
+        entrypoint: str = "",
+        protocol: str = "",
+        data_version: str = "",
         files: list[str] | None = None,
         args: list[str] | None = None,
         seed: int | None = None,
@@ -67,11 +133,16 @@ class ResearchExecution:
         input_jobs: list[str] | None = None,
         datasets: list[str] | None = None,
         name: str | None = None,
+        target: str | None = None,
+        command: list[str] | tuple[str, ...] | None = None,
     ):
         ctx = self.ctx
         system, study_id = ctx.research_system, ctx.study_id
         if not system.modules.has_capability("experiment.execution"):
             raise ValueError("Experiment module is disabled")
+
+        resolved_target, _ = resolve_target(ctx, target)
+        clean_cmd = tuple(str(c) for c in (command or ()) if str(c))
 
         resolved_input_jobs: list[str] = []
         for jid in (input_jobs or ()):
@@ -85,7 +156,7 @@ class ResearchExecution:
         clean_check = _rel_posix(check_entrypoint) if check_entrypoint else ""
         clean_files: list[str] = []
         if files is not None:
-            selected = files
+            selected = _expand_workspace_files(Path(ctx.workspace), files)
         else:
             selected = [p.relative_to(ctx.workspace).as_posix() for p in (ctx.workspace / "src").rglob("*.py")]
 
@@ -103,7 +174,7 @@ class ResearchExecution:
             if cf not in clean_files:
                 clean_files.append(cf)
 
-        if not clean_files and files is not None:
+        if not clean_files and files is not None and not clean_entry:
             fallback = [p.relative_to(ctx.workspace).as_posix() for p in (ctx.workspace / "src").rglob("*.py")]
             for f in fallback:
                 cf = _rel_posix(f)
@@ -119,6 +190,14 @@ class ResearchExecution:
                     system.datasets.resolve_or_register(sref, search_roots=search_roots, version=data_version)
                 )
         merged_data_assets = merge_data_assets((), extra_data_assets)
+        for asset in merged_data_assets:
+            if asset.get("location") == "remote":
+                ds_target = str(asset.get("target") or "").strip()
+                if ds_target != resolved_target:
+                    raise ValueError(
+                        f"Dataset '{asset.get('name') or asset.get('id')}' resides on remote target '{ds_target}' "
+                        f"and cannot be used on target '{resolved_target}'"
+                    )
         mounted_paths = {a["mount_path"] for a in merged_data_assets if a.get("mount_path")}
         if mounted_paths:
             clean_files = [f for f in clean_files if f not in mounted_paths]
@@ -134,6 +213,11 @@ class ResearchExecution:
                 clean_files = part_code + missing
                 merged_data_assets = merge_data_assets(merged_data_assets, auto_assets)
 
+        if clean_cmd and not clean_entry:
+            if not clean_files:
+                raise ValueError("Command experiments require entrypoint or at least one file in files")
+            clean_entry = clean_files[0]
+
         if clean_entry and clean_entry not in clean_files:
             clean_files.append(clean_entry)
         if clean_check and clean_check not in clean_files:
@@ -141,16 +225,7 @@ class ResearchExecution:
 
         eff_args = [] if args is None else args
         eff_seed = 0 if seed is None else seed
-        eff_timeout = (
-            ctx.config.plugins.harness.experiment_timeout_seconds
-            if timeout_seconds is None
-            else timeout_seconds
-        )
-        if eff_timeout is not None and ctx.config.plugins.budget.enabled:
-            wall_limit = ctx.config.plugins.budget.max_wall_seconds
-            if wall_limit is not None and ctx.state is not None:
-                remaining_wall = max(1, int(wall_limit - (time.time() - ctx.state.started_at)))
-                eff_timeout = min(int(eff_timeout), remaining_wall)
+        eff_timeout = None
         eff_parent = parent_id or None
         if eff_parent:
             eff_parent = self.resolve(eff_parent).id
@@ -176,6 +251,8 @@ class ResearchExecution:
             input_jobs=tuple(resolved_input_jobs),
             name=experiment_name("" if name is None else name),
             data_assets=tuple(merged_data_assets),
+            target=resolved_target,
+            command=clean_cmd,
         )
         req_key = request_key.strip() or f"req_{uuid4().hex[:10]}"
         with authorization_scope(None, spec):

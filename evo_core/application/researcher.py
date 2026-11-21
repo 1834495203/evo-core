@@ -27,16 +27,23 @@ environment evidence before ruling out a dependency or dataset.
 Use `execute` (with purpose=environment/setup/test/debug/analysis) for quick shell checks, package
 installation, unit tests, data inspection, or workspace cleanup. Use `run_diagnostic` (passing
 inline `code` or a workspace `entrypoint`) for isolated Python probes, setup, tests, debugging, or
-non-measurement analysis; diagnostic output is engineering history and uses no experiment slot.
-For background diagnostics (`wait=false`), wait with `wait_for_evidence(experiments=["diagnostic:..."])`.
+non-measurement analysis; note that `run_diagnostic` runs in an isolated temporary directory containing
+only `entrypoint` and paths explicitly listed in `files` (directories/globs supported), and edits to
+non-`outputs/` relative paths do not sync back to the local workspace.
+For background diagnostics or async experiments (`wait=false`), inspect live progress/output anytime
+with `read_evidence` (e.g. `reference="diagnostic:..."` or the experiment ID) or wait with
+`wait_for_evidence`.
 Use `run_experiment` for a scientific question with an explicit comparison and planned metrics.
-You can set `timeout_seconds`, `parent_id`, `metrics_path`, `check_runner`, and `module`.
-The harness freezes the code and inputs, runs them, and saves the result.
+You can set `parent_id`, `metrics_path`, `check_runner`, `module`, `target`, and
+`command` (for C++/Rust/shell builds or custom launchers), and pass directories or globs in `files`.
+When multiple execution targets are configured in your environment summary, route shell commands,
+diagnostics, datasets, and experiments with `target=<name>`. When `view_image` is available, use it to
+inspect generated plots or visual artifacts directly.
+The harness freezes the code and inputs, runs them with no forced timeout, and saves the result.
 Write measurements to outputs/metrics.json (or your declared `metrics_path`). Note that when
 finished artifacts are synced back into your workspace under `results/<job_id>/`, the leading
 `outputs/` prefix is stripped (e.g., `results/<job_id>/metrics.json`, `results/<job_id>/stdout.log`).
-For large datasets (>2 MB or binary assets), register them with `register_experiment_dataset` or pass
-`datasets=[...]` to `run_experiment`.
+For large datasets or static binary assets (e.g., >2 MB files, pretrained weights, reference stats, or shared asset directories), register them with `register_experiment_dataset` and pass `datasets=[...]` to `run_experiment`.
 Every succeeded experiment cited in your final report MUST have a verification receipt: supply
 `check_entrypoint` when calling `run_experiment`, or run `verify_experiment` on the completed job.
 A checker can be a pytest file or a script writing outputs/checks.json with named checks and boolean
@@ -125,7 +132,7 @@ class ResearcherTools:
         purpose,
         comparison,
         metrics,
-        entrypoint,
+        entrypoint="",
         files=None,
         check_entrypoint=None,
         data_version="",
@@ -134,29 +141,35 @@ class ResearcherTools:
         args=None,
         seed=0,
         wait=True,
-        timeout_seconds=None,
         parent_id=None,
         base_experiment=None,
         metrics_path=None,
         check_runner=None,
         module=None,
+        target=None,
+        command=None,
     ):
         if not purpose.strip() or not comparison.strip() or not metrics or any(not metric.strip() for metric in metrics):
             raise ValueError(
                 "Declare a scientific question, comparison and at least one planned metric. "
                 "Use run_diagnostic or execute for environment probes, tests, or debugging."
             )
+        if not str(entrypoint or "").strip() and not command:
+            raise ValueError("Provide entrypoint or command")
         eff_parent = parent_id or base_experiment
+        eff_files = files if files is not None else ([entrypoint] if str(entrypoint or "").strip() else None)
         options = {
+            "files": eff_files,
             "check_entrypoint": check_entrypoint,
             "datasets": datasets,
             "input_jobs": input_jobs,
             "args": args,
-            "timeout_seconds": timeout_seconds,
             "parent_id": eff_parent,
             "metrics_path": metrics_path,
             "check_runner": check_runner,
             "module": module,
+            "target": target,
+            "command": command,
         }
         result = self.call(
             "submit_experiment",
@@ -164,7 +177,6 @@ class ResearcherTools:
             purpose=purpose,
             protocol=json.dumps({"comparison": comparison, "metrics": metrics}, ensure_ascii=False),
             entrypoint=entrypoint,
-            files=files or [entrypoint],
             data_version=data_version or ("registered-inputs" if datasets else "synthetic-v1"),
             seed=seed,
             wait=wait,
@@ -174,13 +186,107 @@ class ResearcherTools:
         job = self.system.harness.get(result["job_id"])
         return self.experiment_brief(result, job)
 
+    def view_image(self, path: str, max_dim: int = 1280):
+        import base64
+
+        mime_map = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+            ".gif": "image/gif",
+        }
+        raw_path = str(path or "").strip()
+        if not raw_path:
+            raise ValueError("Provide a non-empty workspace image path or artifact:<sha256> reference")
+
+        if raw_path.startswith("artifact:"):
+            digest_id = raw_path.removeprefix("artifact:").strip()
+            raw_bytes = self.system.artifacts.read(digest_id)
+            if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                mime = "image/png"
+            elif raw_bytes.startswith(b"\xff\xd8\xff"):
+                mime = "image/jpeg"
+            elif raw_bytes.startswith(b"RIFF") and raw_bytes[8:12] == b"WEBP":
+                mime = "image/webp"
+            elif raw_bytes.startswith((b"GIF87a", b"GIF89a")):
+                mime = "image/gif"
+            else:
+                raise ValueError(f"Artifact {raw_path} is not a recognized PNG/JPEG/WEBP/GIF image")
+            display_path = raw_path
+        else:
+            resolved = self.ctx.sandbox.resolve_path(raw_path)
+            if not resolved.is_file():
+                raise ValueError(f"Image file not found: {raw_path}")
+            ext = resolved.suffix.lower()
+            if ext not in mime_map:
+                raise ValueError(
+                    f"Unsupported image format '{ext}'. Supported: {', '.join(sorted(mime_map))}"
+                )
+            raw_bytes = resolved.read_bytes()
+            mime = mime_map[ext]
+            display_path = self.ctx.sandbox.rel_path(resolved)
+
+        if len(raw_bytes) > 32 * 1024 * 1024:
+            raise ValueError("Image exceeds 32 MB maximum size")
+
+        encoded_bytes = raw_bytes
+        width = height = None
+        cap_dim = max(64, min(4096, int(max_dim or 1280)))
+        try:
+            import io
+            from PIL import Image
+
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                width, height = img.size
+                if max(img.size) > cap_dim:
+                    resized = img.copy()
+                    resized.thumbnail((cap_dim, cap_dim))
+                    buf = io.BytesIO()
+                    fmt = "JPEG" if mime == "image/jpeg" else "PNG"
+                    if fmt == "JPEG" and resized.mode not in ("RGB", "L"):
+                        resized = resized.convert("RGB")
+                    resized.save(buf, format=fmt)
+                    encoded_bytes = buf.getvalue()
+                    width, height = resized.size
+                    mime = "image/jpeg" if fmt == "JPEG" else "image/png"
+        except ImportError:
+            if len(encoded_bytes) > 8 * 1024 * 1024:
+                raise ValueError(
+                    "Image exceeds 8 MB without Pillow installed for resizing; install `evo-core[vision]` or resize locally."
+                )
+
+        blob_hash = self.system.artifacts.put(encoded_bytes)
+        artifact_ref = f"artifact:{blob_hash}"
+        data_url = f"data:{mime};base64,{base64.b64encode(encoded_bytes).decode('ascii')}"
+        if self.ctx.state is not None:
+            pending = self.ctx.state.metadata.setdefault("pending_images", [])
+            pending.append({
+                "path": display_path,
+                "artifact_ref": artifact_ref,
+                "data_url": data_url,
+                "mime_type": mime,
+                "bytes": len(encoded_bytes),
+            })
+        receipt = {
+            "status": "attached",
+            "path": display_path,
+            "artifact_ref": artifact_ref,
+            "mime_type": mime,
+            "bytes": len(encoded_bytes),
+            "note": "Image attached for visual inspection in your next message.",
+        }
+        if width is not None and height is not None:
+            receipt["width"] = width
+            receipt["height"] = height
+        return receipt
+
     def verify_experiment(
         self,
         job_id,
         check_entrypoint="",
         files=None,
         args=None,
-        timeout_seconds=None,
         check_runner=None,
         runner=None,
         checker=None,
@@ -196,7 +302,6 @@ class ResearcherTools:
         options = {
             "files": files,
             "args": args,
-            "timeout_seconds": timeout_seconds,
             "check_runner": eff_runner,
         }
         result = self.call(
@@ -332,10 +437,28 @@ class ResearcherTools:
                 f"{results_dir}/{a[len('outputs/'):] if a.startswith('outputs/') else a}"
                 for a in sorted(artifacts)
             ][:20]
-        if "timeout_seconds" in spec:
-            brief["timeout_seconds"] = spec["timeout_seconds"]
+        brief["target"] = spec.get("target") or "local"
+        remote_artifacts = res_obj.get("remote_artifacts") or {}
+        if remote_artifacts:
+            brief["remote_artifacts"] = {
+                k: (
+                    {fk: fv for fk, fv in v.items() if fk in {"target", "remote_path", "size_bytes", "sha256"}}
+                    if isinstance(v, dict) else v
+                )
+                for k, v in list(remote_artifacts.items())[:20]
+            }
         if spec.get("parent_id"):
             brief["parent_id"] = spec["parent_id"]
+        if brief.get("status") == "running" and job is not None:
+            out_t = str(result.get("stdout_tail") or "")
+            err_t = str(result.get("stderr_tail") or "")
+            if not out_t and not err_t:
+                from .targets import live_job_tails
+                out_t, err_t = live_job_tails(self.ctx, job)
+            if out_t:
+                brief["stdout_tail"] = out_t
+            if err_t:
+                brief["stderr_tail"] = err_t
         if brief.get("status") == "succeeded" and brief.get("checks_passed") is None:
             brief["verification_hint"] = (
                 "Succeeded without checks. Call verify_experiment(job_id=..., check_entrypoint=...) "
@@ -607,8 +730,10 @@ class ResearcherTools:
                 return {**{k: v for k, v in result.items() if k != "content"},
                         **self.reading.read_artifact(snapshot["records"], artifact, offset, max_chars, view)}
             job = next((j for j in snapshot["jobs"] if j["id"] == result.get("job_id")), None)
+            extra_tails = {"stdout_tail": result["stdout_tail"][-1600:]} if result.get("stdout_tail") else {}
             return {
                 **self.experiment_brief(result, job),
+                **extra_tails,
                 "artifact_files": result.get("artifact_files", [])[:25],
                 "manifest_files": result.get("manifest_files", [])[:25],
                 "stderr_tail": result.get("stderr_tail", "")[-750:],
@@ -781,30 +906,39 @@ class ResearcherTools:
             {"query": string, "path": string, "reference": string, "limit": integer,
              "case_sensitive": boolean}, ("query",))
         tools.extend(self.registry[name] for name in ("ls", "read_file", "write_file", "edit_file", "execute") if name in self.registry)
-        add("run_diagnostic", "Run Python for environment probes, setup, tests, debugging, or non-measurement analysis. "
-            "Pass either inline `code` or a workspace `entrypoint` (.py). "
-            "Logs and outputs are recorded apart from the scientific experiment ledger. "
-            "Pass wait=false for long setup/analysis tasks to run in the background and wait with wait_for_evidence(experiments=['diagnostic:...']).",
+        if bool(getattr(getattr(self.ctx, "config", None), "vision", False)):
+            add(
+                "view_image",
+                "Inspect a PNG/JPEG/WEBP/GIF image in the workspace or archived artifacts (artifact:<sha256>) visually.",
+                self.view_image,
+                ("workspace.read",),
+                {"path": string, "max_dim": integer},
+                ("path",),
+            )
+        add("run_diagnostic", "Run Python for environment probes, setup, tests, debugging, or non-measurement analysis with no forced execution timeout. "
+            "Runs in an isolated temporary directory containing only `entrypoint` and paths declared in `files` (directories/globs supported); "
+            "relative changes outside `outputs/` do not sync back to the local workspace. "
+            "Pass wait=false and inspect live output with read_evidence(reference='diagnostic:...') or wait with wait_for_evidence(experiments=['diagnostic:...']).",
             self.engineering.run, ("diagnostic.run", "workspace.read"),
             {"purpose": string, "entrypoint": string, "code": string, "files": strings, "args": strings,
-             "timeout_seconds": integer, "kind": {"enum": ["environment", "setup", "test", "debug", "analysis"]},
-             "wait": boolean},
+             "kind": {"enum": ["environment", "setup", "test", "debug", "analysis"]},
+             "wait": boolean, "target": string},
             ("purpose",))
         if "submit_experiment" in self.registry and self.system.modules.has_capability("experiment.execution"):
-            add("run_experiment", "Freeze and run a workspace Python experiment. Include only its source dependencies "
-                "in files. Optionally attach a checker (`check_entrypoint`), `timeout_seconds`, `parent_id`, `metrics_path`, "
-                "`check_runner`, `module`, registered `datasets`, or `input_jobs` from previous formal runs. "
-                "Use wait=false to continue research while it runs.",
+            add("run_experiment", "Freeze and run a workspace experiment (Python or non-Python `command`) with no forced execution timeout. Include only its source dependencies "
+                "or directories/globs in `files`. Optionally attach a checker (`check_entrypoint`), `parent_id`, `metrics_path`, "
+                "`check_runner`, `module`, registered `datasets`, `input_jobs`, `target`, or `command`. "
+                "Use wait=false and call read_evidence or wait_for_evidence to monitor running progress.",
                 self.run_experiment, ("experiment.submit",),
                 {"name": string, "purpose": string, "comparison": string, "metrics": strings,
                  "entrypoint": string, "files": strings, "check_entrypoint": string,
                  "check_runner": {"enum": ["auto", "pytest", "checks_json"]},
                  "data_version": string, "datasets": strings, "input_jobs": strings,
                  "args": strings, "seed": integer, "wait": boolean,
-                 "timeout_seconds": integer, "parent_id": string, "base_experiment": string,
-                 "metrics_path": string, "module": boolean},
-                ("name", "purpose", "comparison", "metrics", "entrypoint"))
-            add("wait_for_evidence", "Wait for results of queued experiments or background diagnostics with a bounded timeout.",
+                 "parent_id": string, "base_experiment": string,
+                 "metrics_path": string, "module": boolean, "target": string, "command": strings},
+                ("name", "purpose", "comparison", "metrics"))
+            add("wait_for_evidence", "Wait for results of queued experiments or background diagnostics.",
                 self.wait_for_experiments, ("experiment.read",),
                 {"experiments": strings, "wait_seconds": integer})
             add("verify_experiment", "Run an independent checker script (pytest or checks_json) against the frozen archive of a finished experiment.",
@@ -812,7 +946,7 @@ class ResearcherTools:
                 {"job_id": string, "check_entrypoint": string, "checker": string,
                  "check_runner": {"enum": ["auto", "pytest", "checks_json"]},
                  "runner": {"enum": ["auto", "pytest", "checks_json"]},
-                 "files": strings, "args": strings, "timeout_seconds": integer},
+                 "files": strings, "args": strings},
                 ("job_id",))
             for extra_name in ("register_experiment_dataset", "list_experiment_datasets"):
                 if extra_name in self.registry:

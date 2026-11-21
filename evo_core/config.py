@@ -31,6 +31,27 @@ class CompactorPluginConfig:
     edit_ratio: float = 0.65
     keep_recent_tools: int = 12
     min_clear_tokens: int = 8_000
+    keep_recent_images: int = 2
+
+
+@dataclass
+class TargetConfig:
+    kind: str = "local"  # local | docker | ssh
+    host: str = ""
+    port: int = 22
+    user: str = ""
+    password: str | None = None
+    password_env: str | None = None
+    key_path: str | None = None
+    remote_root: str = "~/.evo_remote"
+    remote_python: str = "python3"
+    max_parallel_workers: int = 1
+    max_archive_bytes: int = 40_000_000
+    gpu_ids: list[str] = field(default_factory=list)
+    datasets: dict[str, str] = field(default_factory=dict)
+    allowed_paths: list[str] = field(default_factory=list)
+    env: dict[str, str] = field(default_factory=dict)
+    description: str = ""
 
 
 @dataclass
@@ -46,10 +67,10 @@ class LiteraturePluginConfig:
 class HarnessPluginConfig:
     enabled: bool = True
     max_experiments: int | None = 16
-    experiment_timeout_seconds: int | None = 300
     max_parallel_workers: int = 2
     experiments_between_reviews: int = 3
-    executor: str = "local"  # local | docker
+    executor: str = "local"  # local | docker | ssh
+    max_archive_bytes: int = 40_000_000
     mlflow_tracking_uri: str | None = None
 
 
@@ -107,11 +128,28 @@ class CoreConfig:
     run_dir: str = "./run_meta"
     science_python: str | None = None
     dangerous_mode: bool = False
-    command_timeout: int = 180
     max_output_chars: int = 24_000
 
     plugins: PluginsConfig = field(default_factory=PluginsConfig)
     researcher_tools: str = "single"
+    vision: bool = False
+    default_target: str = "local"
+    targets: dict[str, TargetConfig] = field(default_factory=dict)
+
+    def secrets_to_redact(self, extra_secret: str | None = None) -> list[str]:
+        secrets: list[str] = []
+        if extra_secret:
+            secrets.append(str(extra_secret))
+        if self.api_key:
+            secrets.append(str(self.api_key))
+        for tcfg in self.targets.values():
+            pwd = tcfg.password if isinstance(tcfg, TargetConfig) else (tcfg or {}).get("password")
+            pwd_env = tcfg.password_env if isinstance(tcfg, TargetConfig) else (tcfg or {}).get("password_env")
+            if pwd:
+                secrets.append(str(pwd))
+            if pwd_env and os.environ.get(pwd_env):
+                secrets.append(os.environ[pwd_env])
+        return list(dict.fromkeys(s for s in secrets if s))
 
     def resolved_api_credentials(self, env_file: Path | None = None) -> tuple[str, str]:
         """Resolve (api_key, base_url) from config, environment, or .env without mutating env."""
@@ -180,5 +218,17 @@ def load_config(
         _merge_dataclass(cfg, raw)
     if overrides:
         _merge_dataclass(cfg, overrides)
+    normalized_targets: dict[str, TargetConfig] = {}
+    for tname, tval in (cfg.targets or {}).items():
+        key = str(tname).strip()
+        if not key:
+            continue
+        if isinstance(tval, TargetConfig):
+            normalized_targets[key] = tval
+        elif isinstance(tval, dict):
+            normalized_targets[key] = _merge_dataclass(TargetConfig(), tval)
+        else:
+            raise ValueError(f"Invalid target configuration for '{tname}'")
+    cfg.targets = normalized_targets
     cfg.researcher_tools = "single"
     return cfg

@@ -124,6 +124,12 @@ class ExperimentGateway:
         if result.error: raise RuntimeError(result.error.message)
         for row in result.data: self._project(row)
 
-    def worker_pool(self, max_workers=2, *, executor="local", python_executable=None):
-        self.execution = {"max_workers": max_workers, "executor": executor, "python_executable": python_executable}
+    def worker_pool(self, max_workers=2, *, executor="local", python_executable=None, max_archive_bytes=None):
+        self.execution = {
+            "max_workers": max_workers,
+            "executor": executor,
+            "python_executable": python_executable,
+        }
+        if max_archive_bytes is not None:
+            self.execution["max_archive_bytes"] = int(max_archive_bytes)
         return ProviderPool(self)

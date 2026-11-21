@@ -75,7 +75,7 @@ class ExperimentSpec:
     data_version: str
     args: tuple[str, ...] = ()
     seed: int = 0
-    timeout_seconds: int | None = 60
+    timeout_seconds: int | None = None
     parent_id: str | None = None
     check_entrypoint: str | None = None
     metrics_path: str = "outputs/metrics.json"
@@ -85,6 +85,8 @@ class ExperimentSpec:
     name: str = ""
     code_submission_id: str = ""
     data_assets: tuple[dict[str, Any], ...] = ()
+    target: str = ""
+    command: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -123,6 +125,7 @@ class ExecutionResult:
     metrics: dict[str, Any]
     artifacts: dict[str, str]
     error: str = ""
+    remote_artifacts: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

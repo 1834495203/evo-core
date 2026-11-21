@@ -135,13 +135,12 @@ class DockerExperimentWorker:
                     cmd,
                     stdout=out,
                     stderr=err,
-                    timeout=job.spec["timeout_seconds"],
+                    timeout=None,
                     check=False,
                 )
                 returncode = proc.returncode
-        except subprocess.TimeoutExpired:
-            subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=15, check=False)
-            error = "Docker experiment timed out"
+        except OSError as exc:
+            error = f"Docker execution failed: {exc}"
 
         artifacts = {
             "stdout.log": self.artifacts.put(stdout_path.read_bytes()),

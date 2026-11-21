@@ -3,6 +3,9 @@
 
 model: deepseek-flash
 researcher_tools: single
+vision: false
+default_target: local
+targets: {}
 auxiliary_model: null          # defaults to model when null
 base_url: null                 # falls back to OPENAI_BASE_URL / .env
 api_key: null                  # falls back to OPENAI_API_KEY / .env
@@ -25,7 +28,6 @@ modules:
 run_dir: ./run_meta
 science_python: null           # optional path to science python Scripts/bin dir
 dangerous_mode: false
-command_timeout: 180
 max_output_chars: 24000
 
 plugins:
@@ -45,6 +47,7 @@ plugins:
     keep_recent_tools: 12
     min_clear_tokens: 8000
     max_tool_result_chars: 12000
+    keep_recent_images: 2
 
   literature:
     enabled: false            # project literature module supplies find/add/list/read tools
@@ -56,6 +59,7 @@ plugins:
     max_experiments: 24
     max_parallel_workers: 2
     executor: local
+    max_archive_bytes: 40000000
     mlflow_tracking_uri: null
 
   sanity_gate:

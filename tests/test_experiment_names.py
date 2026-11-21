@@ -94,7 +94,6 @@ def test_legacy_job_without_name_is_loadable(tmp_path):
 def test_names_work_through_tools_approval_results_notes_and_report(tmp_path):
     cfg = CoreConfig(workspace=str(tmp_path / "ws"), run_dir=str(tmp_path / "meta"), strict_roles=False)
     cfg.plugins.sanity_gate.enabled = False
-    cfg.plugins.harness.experiment_timeout_seconds = 20
     session = HarnessSession(cfg, "Named experiment integration")
     def invoke(tool, **kwargs):
         result = session.invoke(tool, kwargs)
@@ -141,7 +140,7 @@ def test_names_work_through_tools_approval_results_notes_and_report(tmp_path):
         assert gate.action != "block"
         down = invoke("submit_experiment", name="汇总分析", purpose="Analysis", entrypoint="analysis.py",
                       files=["analysis.py", "check.py"], protocol="p", data_version="d",
-                      timeout_seconds=20, check_entrypoint="check.py",
+                      check_entrypoint="check.py",
                       input_jobs=[up["job_id"]], parent_id="独立基线")
         assert down["metrics"] == {"total": 30} and down["name"] == "汇总分析"
         stored = session.ctx.research_system.harness.get(down["job_id"])

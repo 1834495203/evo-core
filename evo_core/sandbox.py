@@ -201,7 +201,6 @@ class WorkspaceSandbox:
         *,
         run_dir: str | Path | None = None,
         dangerous: bool = False,
-        default_timeout: int = 180,
         max_output_chars: int = 24_000,
         science_python: str | None = None,
     ) -> None:
@@ -211,7 +210,6 @@ class WorkspaceSandbox:
         self.logs_dir = self.run_dir / "tool_logs"
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self.dangerous = dangerous
-        self.default_timeout = default_timeout
         self.max_output_chars = max_output_chars
         self.git_bash = discover_git_bash()
         self.science_python_dir = discover_science_python_dir(science_python)
@@ -289,29 +287,20 @@ class WorkspaceSandbox:
         proc = subprocess.Popen(["/bin/sh", "-c", command], **kwargs)
         return proc, None
 
-    def execute(self, command: str, timeout: int | None = None) -> tuple[int, str]:
-        """Run *command* synchronously with timeout and output capping/offload."""
+    def execute(self, command: str) -> tuple[int, str]:
+        """Run *command* synchronously to completion with output capping/offload."""
         err = validate_command(command, dangerous=self.dangerous)
         if err:
             return 1, err
 
-        effective_timeout = max(1, min(3600, int(timeout or self.default_timeout)))
         proc, script_path = self.spawn_shell(
             command,
             stdout_target=subprocess.PIPE,
             stderr_target=subprocess.PIPE,
         )
         try:
-            stdout, stderr = proc.communicate(timeout=effective_timeout)
+            stdout, stderr = proc.communicate()
             rc = proc.returncode or 0
-        except subprocess.TimeoutExpired:
-            _terminate_tree(proc)
-            try:
-                stdout, stderr = proc.communicate(timeout=2)
-            except Exception:
-                stdout, stderr = "", ""
-            combined = self._format_output(stdout, stderr, rc=124, timed_out=effective_timeout)
-            return 124, combined
         finally:
             if script_path and script_path.exists():
                 script_path.unlink(missing_ok=True)
@@ -324,7 +313,6 @@ class WorkspaceSandbox:
         stderr: str,
         *,
         rc: int,
-        timed_out: int | None = None,
     ) -> str:
         parts: list[str] = []
         if stdout.strip():
@@ -343,11 +331,6 @@ class WorkspaceSandbox:
                 f"full output saved to {log_file}] ...\n\n{tail}"
             )
 
-        if timed_out is not None:
-            return (
-                f"{body}\n\n[Command timed out after {timed_out}s (exit=124). "
-                "For long jobs, pass a larger timeout up to 3600 or use run_in_background.]"
-            )
         status = "succeeded" if rc == 0 else f"failed with exit code {rc}"
         return f"{body}\n\n[Command {status}]"
 

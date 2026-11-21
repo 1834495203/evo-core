@@ -42,6 +42,8 @@ TOOL_CAPABILITIES = {
     **dict.fromkeys(("find_papers", "add_paper", "admit_paper", "list_papers", "annotate_paper", "read_library_paper", "list_paper_searches", "read_paper_search"), "literature.library"),
     **dict.fromkeys(("write_long_term_note", "read_long_term_note", "search_long_term_notes"), "notes.store"),
     **dict.fromkeys(("submit_experiment", "poll_experiments", "verify_experiment", "annotate_experiment", "inspect_experiment", "get_execution_environment", "register_experiment_dataset", "list_experiment_datasets"), "experiment.execution"),
+    "execute": "process.execute",
+    "run_diagnostic": "diagnostic.run",
 }
 
 
@@ -50,7 +52,7 @@ def arguments(properties=None, required=()):
             "required": list(required), "additionalProperties": False}
 
 
-def canonical_run(run, files, source_dir, *, timeout=300):
+def canonical_run(run, files, source_dir, *, timeout=None):
     """One normalization shared by all coding and execution providers."""
     from dataclasses import asdict
     values = dict(run)

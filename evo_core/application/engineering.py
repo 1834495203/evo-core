@@ -10,7 +10,9 @@ import time
 from uuid import uuid4
 
 from ..sandbox import _terminate_tree
+from .execution import _expand_workspace_files
 from .run_feedback import failure_feedback
+from .targets import get_ssh_manager, resolve_target
 from ..system.domain import now
 from ..system.storage.artifacts import relative_path
 
@@ -33,11 +35,20 @@ class EngineeringRuns:
         if record["status"] != "succeeded":
             stderr = (root / "stderr.log").read_bytes()[-8000:].decode("utf-8", errors="replace")
             stdout = (root / "stdout.log").read_bytes()[-4000:].decode("utf-8", errors="replace")
-            record["failure"] = failure_feedback(
-                stderr, error=record.get("error", ""), python=self.python, cwd=str(workspace),
-                files=manifest, logs=logs, returncode=record.get("returncode"),
-                stdout=stdout, source_root=self.ctx.workspace,
+            cmd = record.get("command") or ()
+            fb = failure_feedback(
+                stderr,
+                error=record.get("error", ""),
+                python=cmd[0] if cmd else self.python,
+                cwd=str(record.get("remote_workspace") or workspace),
+                files=manifest,
+                logs=logs,
+                returncode=record.get("returncode"),
+                stdout=stdout,
+                source_root=self.ctx.workspace,
             )
+            fb["target"] = record.get("target", "local")
+            record["failure"] = fb
         self.save(root, record)
         self.ctx.emit_event("diagnostic_finished", diagnostic_id=record["id"], status=record["status"])
 
@@ -56,7 +67,7 @@ class EngineeringRuns:
                 return records
             time.sleep(0.05)
 
-    def run(self, purpose, entrypoint="", files=None, args=None, timeout_seconds=60, kind="debug", wait=True, code=""):
+    def run(self, purpose, entrypoint="", files=None, args=None, kind="debug", wait=True, code="", target=None):
         if not purpose.strip():
             raise ValueError("A diagnostic needs a purpose")
         if kind not in {"environment", "setup", "test", "debug", "analysis"}:
@@ -71,21 +82,24 @@ class EngineeringRuns:
         else:
             entrypoint = "_inline_diag.py"
 
-        if inline_code.strip():
-            selected = tuple(dict.fromkeys(files or []))
-            for name in selected:
-                path = self.ctx.sandbox.resolve_path(name)
-                if not path.is_file():
-                    raise ValueError(f"Missing diagnostic input: {name}")
-            manifest = self.artifacts.freeze(self.ctx.workspace, selected) if selected else {}
-        else:
-            selected = tuple(dict.fromkeys([entrypoint, *(files or [])]))
-            for name in selected:
-                # Match the workspace boundary for agent-authored files.
-                path = self.ctx.sandbox.resolve_path(name)
-                if not path.is_file():
-                    raise ValueError(f"Missing diagnostic input: {name}")
-            manifest = self.artifacts.freeze(self.ctx.workspace, selected)
+        expanded_files = _expand_workspace_files(self.ctx.workspace, list(files or [])) if files else []
+        resolved_target, tcfg = resolve_target(self.ctx, target)
+
+        selected = tuple(
+            dict.fromkeys(expanded_files if inline_code.strip() else [entrypoint, *expanded_files])
+        )
+        for name in selected:
+            # Match the workspace boundary for agent-authored files.
+            path = self.ctx.sandbox.resolve_path(name)
+            if not path.is_file():
+                if resolved_target != "local":
+                    raise ValueError(
+                        f"Missing local workspace file for diagnostic 'files': {name} "
+                        f"(`files` only snapshots files from the local workspace; for files already on remote target "
+                        f"'{resolved_target}', read their remote path / EVO_SCRATCH_DIR in code or run via execute)"
+                    )
+                raise ValueError(f"Missing diagnostic input: {name}")
+        manifest = self.artifacts.freeze(self.ctx.workspace, selected) if selected else {}
 
         run_id = self.run_id(self.ctx.tool_request_key)
         root = self.root / run_id
@@ -99,18 +113,94 @@ class EngineeringRuns:
             inline_target = workspace / relative_path(entrypoint)
             inline_target.parent.mkdir(parents=True, exist_ok=True)
             inline_target.write_text(inline_code, encoding="utf-8")
-        command = [self.python, entrypoint, *(args or [])]
-        max_timeout = 600 if kind in {"setup", "analysis"} else 300
-        timeout = min(max(1, timeout_seconds), max_timeout)
-        wall_limit = self.ctx.config.plugins.budget.max_wall_seconds
-        if self.ctx.config.plugins.budget.enabled and wall_limit is not None:
-            timeout = min(timeout, max(1, wall_limit - (time.time() - self.ctx.state.started_at)))
+        py_exe = tcfg.remote_python if tcfg.kind == "ssh" and tcfg.remote_python else self.python
+        command = [py_exe, entrypoint, *(args or [])]
         record = {"id": run_id, "kind": kind, "purpose": purpose, "status": "running",
-                  "command": command, "manifest": manifest, "study_id": self.ctx.study_id,
-                  "started_at": now(), "timeout_seconds": timeout}
+                  "target": resolved_target, "command": command, "manifest": manifest,
+                  "study_id": self.ctx.study_id, "started_at": now()}
         self.save(root, record)
-        self.ctx.emit_event("diagnostic_started", diagnostic_id=run_id, diagnostic_kind=kind)
+        self.ctx.emit_event("diagnostic_started", diagnostic_id=run_id, diagnostic_kind=kind, target=resolved_target)
         started = time.monotonic()
+
+        mod_reg = getattr(self.ctx, "module_registry", None)
+        has_diag_mod = mod_reg is not None and mod_reg.has_capability("diagnostic.run")
+        provider_id = mod_reg.provider("diagnostic.run") if has_diag_mod else ""
+        use_diag_module = has_diag_mod and (resolved_target != "local" or not str(provider_id).endswith("ssh_remote"))
+        if use_diag_module or tcfg.kind == "ssh":
+            def _run_remote_and_finalize():
+                stdout_text = ""
+                stderr_text = ""
+                try:
+                    if use_diag_module:
+                        import base64
+                        service = mod_reg.service("diagnostic.run")
+                        files_b64 = {
+                            rel_p: base64.b64encode(self.artifacts.read(bhash)).decode("ascii")
+                            for rel_p, bhash in manifest.items()
+                        }
+                        res = service.run(
+                            run_id=run_id,
+                            kind=kind,
+                            purpose=purpose,
+                            entrypoint=entrypoint,
+                            code=inline_code,
+                            manifest=dict(manifest),
+                            files_b64=files_b64,
+                            args=list(args or ()),
+                            target=resolved_target,
+                        )
+                    else:
+                        mgr = get_ssh_manager(self.ctx)
+                        if mgr is None:
+                            raise RuntimeError(f"SSH target '{resolved_target}' could not be initialized")
+                        res = mgr.run_diagnostic(
+                            resolved_target,
+                            run_id=run_id,
+                            manifest=manifest,
+                            artifacts=self.artifacts,
+                            entrypoint=entrypoint,
+                            inline_code=inline_code,
+                            args=list(args or ()),
+                        )
+                    stdout_text = str(res.get("stdout", ""))
+                    stderr_text = str(res.get("stderr", ""))
+                    if res.get("remote_workspace"):
+                        record["remote_workspace"] = str(res["remote_workspace"])
+                    for out_rel, raw_b64 in (res.get("output_files") or {}).items():
+                        import base64
+                        dest = workspace / relative_path(out_rel)
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_bytes(base64.b64decode(raw_b64))
+                    record["status"] = str(res.get("status") or ("succeeded" if res.get("returncode") == 0 else "failed"))
+                    if res.get("returncode") is not None:
+                        record["returncode"] = res.get("returncode")
+                    if res.get("error"):
+                        record["error"] = str(res.get("error"))
+                except Exception as exc:
+                    record.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+                    stderr_text = stderr_text or f"{type(exc).__name__}: {exc}\n"
+                (root / "stdout.log").write_bytes(stdout_text.encode("utf-8", errors="replace"))
+                (root / "stderr.log").write_bytes(stderr_text.encode("utf-8", errors="replace"))
+                self._finalize(root, workspace, record, manifest, started)
+
+            if not wait:
+                threading.Thread(target=_run_remote_and_finalize, daemon=True).start()
+                return {
+                    "id": run_id,
+                    "kind": kind,
+                    "purpose": purpose,
+                    "status": "running",
+                    "target": resolved_target,
+                    "study_id": self.ctx.study_id,
+                    "reference": f"diagnostic:{run_id}",
+                    "note": f"Running in background; query live status with read_evidence(reference='diagnostic:{run_id}') or wait with wait_for_evidence(experiments=['diagnostic:{run_id}'], wait_seconds=120).",
+                }
+            _run_remote_and_finalize()
+            return {k: v for k, v in record.items() if k not in {"manifest", "command"}} | {
+                "reference": f"diagnostic:{run_id}",
+                "stdout_tail": self.tail(root / "stdout.log"), "stderr_tail": self.tail(root / "stderr.log"),
+            }
+
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8",
                "PYTHONUTF8": "1", "MPLBACKEND": "Agg"}
         for key in ("OPENAI_API_KEY", "CUSTOM_OPENAI_API_KEY", "DEEPSEEK_API_KEY"):
@@ -140,16 +230,8 @@ class EngineeringRuns:
 
         def _await_and_finalize():
             try:
-                try:
-                    returncode = proc.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    _terminate_tree(proc)
-                    if proc.poll() is None:
-                        proc.kill()
-                    proc.wait()
-                    record.update(status="timed_out", error=f"Exceeded {timeout:.1f} seconds")
-                else:
-                    record.update(status="succeeded" if returncode == 0 else "failed", returncode=returncode)
+                returncode = proc.wait()
+                record.update(status="succeeded" if returncode == 0 else "failed", returncode=returncode)
             finally:
                 stdout.close()
                 stderr.close()
@@ -162,10 +244,10 @@ class EngineeringRuns:
                 "kind": kind,
                 "purpose": purpose,
                 "status": "running",
+                "target": resolved_target,
                 "study_id": self.ctx.study_id,
-                "timeout_seconds": timeout,
                 "reference": f"diagnostic:{run_id}",
-                "note": f"Running in background; wait for completion with wait_for_evidence(experiments=['diagnostic:{run_id}'], wait_seconds=120).",
+                "note": f"Running in background; query live status with read_evidence(reference='diagnostic:{run_id}') or wait with wait_for_evidence(experiments=['diagnostic:{run_id}'], wait_seconds=120).",
             }
 
         _await_and_finalize()
@@ -202,11 +284,31 @@ class EngineeringRuns:
             if record["status"] in {"failed", "timed_out"} and "failure" not in record:
                 record["failure"] = self.failure(record)
             if record["status"] == "running":
-                record["stdout_tail"] = self.tail(root / "stdout.log") if (root / "stdout.log").is_file() else ""
-                record["stderr_tail"] = self.tail(root / "stderr.log") if (root / "stderr.log").is_file() else ""
+                if record.get("started_at"):
+                    from datetime import datetime, timezone
+                    try:
+                        st = datetime.fromisoformat(record["started_at"])
+                        record["elapsed_seconds"] = round(max(0.0, (datetime.now(timezone.utc) - st).total_seconds()), 1)
+                    except Exception:
+                        pass
+                out_tail = ""
+                err_tail = ""
+                if record.get("target", "local") != "local":
+                    mgr = get_ssh_manager(self.ctx)
+                    if mgr is not None and hasattr(mgr, "tail_diagnostic"):
+                        try:
+                            out_tail, err_tail = mgr.tail_diagnostic(record["target"], run_id)
+                        except Exception:
+                            out_tail = self.tail(root / "stdout.log") if (root / "stdout.log").is_file() else ""
+                            err_tail = self.tail(root / "stderr.log") if (root / "stderr.log").is_file() else ""
+                else:
+                    out_tail = self.tail(root / "stdout.log") if (root / "stdout.log").is_file() else ""
+                    err_tail = self.tail(root / "stderr.log") if (root / "stderr.log").is_file() else ""
+                record["stdout_tail"] = out_tail
+                record["stderr_tail"] = err_tail
                 record["hint"] = (
-                    f"Still running; call wait_for_evidence(experiments=['diagnostic:{run_id}'], wait_seconds=120) "
-                    "instead of polling read_evidence."
+                    f"Still running; poll live output again with read_evidence(reference='diagnostic:{run_id}') "
+                    f"or wait with wait_for_evidence(experiments=['diagnostic:{run_id}'], wait_seconds=120)."
                 )
             return record
         if file_path in record.get("logs", {}):
@@ -255,8 +357,15 @@ class EngineeringRuns:
                 pass
         command = record.get("command") or ()
         workspace = self.root / record["id"] / "workspace"
-        return failure_feedback(stderr, error=record.get("error", ""),
-                                python=command[0] if command else self.python,
-                                cwd=str(workspace), files=record.get("manifest", {}), logs=logs,
-                                returncode=record.get("returncode"),
-                                source_root=self.ctx.workspace)
+        fb = failure_feedback(
+            stderr,
+            error=record.get("error", ""),
+            python=command[0] if command else self.python,
+            cwd=str(record.get("remote_workspace") or workspace),
+            files=record.get("manifest", {}),
+            logs=logs,
+            returncode=record.get("returncode"),
+            source_root=self.ctx.workspace,
+        )
+        fb["target"] = record.get("target", "local")
+        return fb

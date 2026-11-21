@@ -284,3 +284,82 @@ def test_output_archive_limit_preserves_metrics_and_records_overflow(tmp_path):
     overflow = json.loads(system.artifacts.read(done.result["artifacts"]["outputs/_archive_overflow.json"]).decode("utf-8"))
     assert overflow["limit_bytes"] == 1024
     assert overflow["skipped_files"][0]["path"] == "outputs/huge_dump.bin"
+
+
+def test_failed_experiments_do_not_count_toward_budget(tmp_path):
+    system, study, spec = setup_study(tmp_path, code="raise RuntimeError('boom')", budget=1)
+    failed_job = system.harness.submit(study.id, 1, spec, "fail-1")
+    assert system.store.snapshot(study.id)["experiment_budget"] == {
+        "limit": 1,
+        "used": 1,
+        "pending_reservations": 0,
+        "remaining": 0,
+    }
+    finished_fail = system.worker("w-fail").run_once()
+    assert finished_fail.id == failed_job.id
+    assert finished_fail.status == "failed"
+    assert system.store.snapshot(study.id)["experiment_budget"] == {
+        "limit": 1,
+        "used": 0,
+        "pending_reservations": 0,
+        "remaining": 1,
+    }
+
+    (Path(spec.source_dir) / "experiment.py").write_text(DEMO_CODE, encoding="utf-8")
+    ok_job = system.harness.submit(study.id, 1, spec, "ok-2")
+    finished_ok = system.worker("w-ok").run_once()
+    assert finished_ok.id == ok_job.id
+    assert finished_ok.status == "succeeded"
+    assert system.store.snapshot(study.id)["experiment_budget"] == {
+        "limit": 1,
+        "used": 1,
+        "pending_reservations": 0,
+        "remaining": 0,
+    }
+    with pytest.raises(ValueError, match="budget"):
+        system.harness.submit(study.id, 1, spec, "over-3")
+
+    # Also verify ExperimentGateway (native experiments_factory) releases failed budget across stores.
+    from evo_core.config import load_config
+    from evo_core.system.bootstrap import build_system as _build
+    from evo_core.runtime.host import Host
+    from evo_core.modules.adapters import configure_host
+    from evo_core.system.storage.artifacts import ArtifactStore
+    from evo_core.application.execution import authorization_scope
+
+    cfg = load_config(
+        Path(__file__).resolve().parents[1] / "config.default.yaml",
+        {
+            "workspace": str(tmp_path / "gw_ws"),
+            "run_dir": str(tmp_path / "gw_meta"),
+        },
+    )
+    gw_ws = Path(cfg.workspace)
+    gw_ws.mkdir(parents=True, exist_ok=True)
+    host = Host(gw_ws / ".research_modules", ArtifactStore(gw_ws / ".research_modules/host_artifacts"), workspace=gw_ws)
+    configure_host(host, cfg)
+    gw_sys = _build(Path(cfg.run_dir) / "system", module_specs=cfg.modules, module_root=gw_ws / ".research_modules", host=host)
+    try:
+        gw_study = gw_sys.controller.create("Gateway failed budget test", max_experiments=1)
+        (gw_ws / "fail.py").write_text("raise ValueError('bad run')\n", encoding="utf-8")
+        (gw_ws / "pass.py").write_text(DEMO_CODE, encoding="utf-8")
+        fail_spec = ExperimentSpec("Fail once", str(gw_ws), ("fail.py",), "fail.py", "p", "d")
+        with authorization_scope(None, fail_spec):
+            j1 = gw_sys.harness.submit(gw_study.id, 1, fail_spec, "gw-1")
+        pool = gw_sys.worker_pool(max_workers=1)
+        pool.wait_all()
+        j1_done = gw_sys.harness.get(j1.id)
+        assert j1_done.status == "failed"
+        assert gw_sys.store.snapshot(gw_study.id)["experiment_budget"]["used"] == 0
+
+        pass_spec = ExperimentSpec("Pass after failure", str(gw_ws), ("pass.py",), "pass.py", "p", "d")
+        with authorization_scope(None, pass_spec):
+            j2 = gw_sys.harness.submit(gw_study.id, 1, pass_spec, "gw-2")
+        pool.wait_all()
+        assert gw_sys.harness.get(j2.id).status == "succeeded"
+        assert gw_sys.store.snapshot(gw_study.id)["experiment_budget"]["used"] == 1
+        with authorization_scope(None, pass_spec):
+            with pytest.raises(ValueError, match="budget"):
+                gw_sys.harness.submit(gw_study.id, 1, pass_spec, "gw-3")
+    finally:
+        gw_sys.modules.close()

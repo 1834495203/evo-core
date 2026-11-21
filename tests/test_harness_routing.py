@@ -69,7 +69,8 @@ def test_harness_routes_formal_work_and_preserves_setup(runtime):
     assert plugin.before_tool_call(state, "run_in_background", {"command": "anything"}, ctx).action == "block"
     debug = {"command": "python -c 'print(1)'", "purpose": "debug"}
     assert plugin.before_tool_call(state, "execute", debug, ctx).action == "allow"
-    assert debug["timeout"] == 30
+    assert "timeout" not in debug
+    assert plugin.before_tool_call(state, "run_diagnostic", {"purpose": "probe", "code": "print(1)"}, ctx).action == "allow"
 
 
 def test_existing_module_and_result_path_register_real_evidence(runtime):

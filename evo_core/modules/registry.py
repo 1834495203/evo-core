@@ -1,11 +1,36 @@
 """Small composition mechanism. Factory paths are trusted application configuration."""
 from dataclasses import dataclass
 from importlib import import_module
+import json
 from pathlib import Path
 from typing import Any, Callable
 from ..runtime.contracts import Module, Result, Manifest, TaskRef, validate_payload, plain
 from ..runtime.host import Host, CallContext, call_scope
 from .adapters import local_manifest, local_exports, validate_legacy
+
+
+def _compact_event_result(capability: str, operation: str, result: Result) -> dict:
+    wire = result.wire()
+    data = wire.get("data")
+    if data is None:
+        return wire
+    bulk_ops = {
+        ("experiment.execution", "list_jobs"),
+        ("experiment.execution", "control"),
+        ("conversation.context", "load"),
+    }
+    serialized = json.dumps(data, ensure_ascii=False, default=str)
+    if (capability, operation) in bulk_ops or len(serialized) > 4096:
+        wire = {
+            **wire,
+            "data": {
+                "_truncated": True,
+                "type": type(data).__name__,
+                "count": len(data) if isinstance(data, (list, dict)) else None,
+                "approx_chars": len(serialized),
+            },
+        }
+    return wire
 
 
 @dataclass(frozen=True)
@@ -197,7 +222,8 @@ class ModuleRegistry:
                 from jsonschema import ValidationError
                 code = "schema_invalid" if isinstance(exc, ValidationError) else "provider_error"
                 result = Result.failure(code, str(exc))
-            self.host.emit("capability_end", identity=identity.__dict__, result=result.wire())
+            self.host.emit("capability_end", identity=identity.__dict__,
+                           result=_compact_event_result(capability, operation, result))
             return result
 
     def native_tools(self, reserved=None):
@@ -361,6 +387,17 @@ def build_modules(root, services, specs=None, *, host=None):
         factory = import_factory(path)
         from ..application.services import native_options
         options = native_options(factory, spec.get("options", {}), Path(root), registry.host, services)
+        m_decl = getattr(factory, "manifest", None)
+        if m_decl is not None and any(
+            c.name in {"experiment.execution", "process.execute", "diagnostic.run"} for c in m_decl.provides
+        ):
+            tmeta = (getattr(registry.host, "provider_defaults", {}) or {}).get("targets", {})
+            secret_names = tuple(dict.fromkeys([
+                *(options.get("secret_names") or ()),
+                *(v["password_secret_key"] for v in tmeta.values() if isinstance(v, dict) and v.get("password_secret_key")),
+            ]))
+            if secret_names:
+                options = {**options, "secret_names": secret_names}
         registry.register(name, factory, requires=spec.get("requires", dependencies),
                           options=options,
                           contract=spec.get("contract", "native" if hasattr(factory, "manifest") else "legacy"))

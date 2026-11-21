@@ -29,15 +29,24 @@ def native_options(factory, options, root, host, services):
     Keep existing project library/context/coding paths while switching protocols.
     The registry itself does not need to interpret these application options.
     """
-    if factory.__module__ != "evo_core.modules.native": return options
+    if factory.__module__ not in {"evo_core.modules.native", "evo_core.modules.ssh_remote"}:
+        return options
     cap = factory.manifest.provides[0].name
-    directories = {"notes.store": root, "literature.library": root / "literature",
+    directories = {
+        "notes.store": root,
+        "literature.library": root / "literature",
         "experiment.execution": root / "experiments",
         "conversation.context": root / "context",
-        "observability.trace": services.root / "tracking" if services is not None else root / "tracing"}
+        "observability.trace": services.root / "tracking" if services is not None else root / "tracing",
+    }
     common = dict(getattr(host, "provider_defaults", {}))
-    defaults = {"data_dir": str(directories[cap])}
-    if cap == "observability.trace": defaults["mlflow_tracking_uri"] = common.get("mlflow_tracking_uri")
+    defaults = {"data_dir": str(directories[cap])} if cap in directories else {}
+    if cap == "observability.trace":
+        defaults["mlflow_tracking_uri"] = common.get("mlflow_tracking_uri")
+    if cap in {"experiment.execution", "process.execute", "diagnostic.run"}:
+        for key in ("default_target", "targets", "max_archive_bytes"):
+            if key in common:
+                defaults[key] = common[key]
     return {**defaults, **options}
 
 

@@ -58,10 +58,19 @@ class ResearchSystem:
         *,
         executor: str = "local",
         python_executable: str | None = None,
+        max_archive_bytes: int | None = None,
     ) -> ParallelWorkerPool:
         if self.modules is not None and self.modules.has_capability("experiment.execution"):
+            if max_archive_bytes is not None:
+                return self.harness.worker_pool(
+                    max_workers,
+                    executor=executor,
+                    python_executable=python_executable,
+                    max_archive_bytes=max_archive_bytes,
+                )
             return self.harness.worker_pool(max_workers, executor=executor,
                                                               python_executable=python_executable)
+        extra = {"max_archive_bytes": max_archive_bytes} if max_archive_bytes is not None else {}
         if executor == "docker":
             from .experiments.docker_worker import DockerExperimentWorker
 
@@ -84,6 +93,7 @@ class ResearchSystem:
             self.root / "executions",
             max_workers=max_workers,
             python_executable=python_executable,
+            **extra,
         )
 
 

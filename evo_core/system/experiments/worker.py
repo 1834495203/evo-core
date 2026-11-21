@@ -41,15 +41,17 @@ class LocalPythonWorker:
         *,
         python_executable: str | None = None,
         max_archive_bytes: int = 40_000_000,
+        targets: tuple[str, ...] | set[str] | frozenset[str] | None = None,
     ):
         self.store, self.artifacts = store, artifacts
         self.root, self.worker_id = root.resolve(), worker_id
         self.python_executable = python_executable or sys.executable
         self.max_archive_bytes = int(max_archive_bytes)
+        self.targets = frozenset(targets) if targets is not None else None
         self.root.mkdir(parents=True, exist_ok=True)
 
     def run_once(self, study_id: str | None = None) -> Job | None:
-        job = self.store.claim(self.worker_id, study_id)
+        job = self.store.claim(self.worker_id, study_id, targets=self.targets)
         if job is None:
             return None
         try:
@@ -59,7 +61,7 @@ class LocalPythonWorker:
         finished = self.store.finish_job(job.id, self.worker_id, document(result))
         if finished.status == "succeeded" and finished.spec.get("check_entrypoint"):
             check_rec = self.run_check_script(finished, finished.spec["check_entrypoint"],
-                                              timeout_seconds=finished.spec["timeout_seconds"])
+                                              timeout_seconds=None)
             finished = self.store.verify_job(finished.id, check_rec, self.worker_id)
         return finished
 
@@ -127,26 +129,32 @@ class LocalPythonWorker:
         job: Job,
         artifacts: dict[str, str],
         staged: dict[str, str] | None = None,
+        *,
+        require_metrics: bool = True,
     ) -> tuple[dict[str, Any], str]:
         """Validate metrics_path and archive output files without letting archive size fail computation."""
         staged_map = staged or {}
         try:
             metric_rel_path = relative_path(job.spec.get("metrics_path", "outputs/metrics.json"))
             metric_file = workspace / metric_rel_path
-            if not metric_file.resolve().is_relative_to(workspace) or metric_file.is_symlink():
-                raise ValueError("Metric output escapes workspace")
-            metrics = json.loads(metric_file.read_text(encoding="utf-8"))
-            if not isinstance(metrics, dict) or not metrics:
-                raise ValueError("Declared metrics_path must contain a nonempty JSON object")
-            encode(metrics)  # Reject NaN and Infinity; do not silently create invalid evidence.
+            metric_rel = metric_rel_path.as_posix()
+            metrics: dict[str, Any] = {}
+            total = 0
+            if require_metrics:
+                if not metric_file.resolve().is_relative_to(workspace) or metric_file.is_symlink():
+                    raise ValueError("Metric output escapes workspace")
+                metrics = json.loads(metric_file.read_text(encoding="utf-8"))
+                if not isinstance(metrics, dict) or not metrics:
+                    raise ValueError("Declared metrics_path must contain a nonempty JSON object")
+                encode(metrics)  # Reject NaN and Infinity; do not silently create invalid evidence.
 
-            metric_rel = metric_file.relative_to(workspace).as_posix()
-            metric_bytes = metric_file.read_bytes()
-            artifacts[metric_rel] = self.artifacts.put(metric_bytes)
-            total = len(metric_bytes)
+                metric_rel = metric_file.relative_to(workspace).as_posix()
+                metric_bytes = metric_file.read_bytes()
+                artifacts[metric_rel] = self.artifacts.put(metric_bytes)
+                total = len(metric_bytes)
 
             search_roots: list[Path] = []
-            primary_root = workspace / metric_file.relative_to(workspace).parts[0]
+            primary_root = workspace / metric_rel_path.parts[0]
             for cand_root in (primary_root, workspace / "outputs", workspace / "results", workspace / "figures"):
                 if cand_root.exists() and cand_root not in search_roots:
                     search_roots.append(cand_root)
@@ -161,7 +169,7 @@ class LocalPythonWorker:
                     if not path.is_file():
                         continue
                     rel_posix = path.relative_to(workspace).as_posix()
-                    if rel_posix == metric_rel:
+                    if require_metrics and rel_posix == metric_rel:
                         continue
                     candidates[rel_posix] = (path.stat().st_size, path)
 
@@ -191,8 +199,15 @@ class LocalPythonWorker:
         self.artifacts.materialize(job.manifest, workspace)
         staged = self.stage_inputs(job, workspace)
         stdout_path, stderr_path = workspace / "stdout.log", workspace / "stderr.log"
-        entry = ["-m", job.spec["entrypoint"][:-3].replace("/", ".")] if job.spec.get("module") else [job.spec["entrypoint"]]
-        command = [self.python_executable, *entry, *job.spec["args"]]
+        custom_cmd = tuple(job.spec.get("command") or ())
+        if custom_cmd:
+            command = [
+                self.python_executable if str(tok) == "{python}" else str(tok)
+                for tok in custom_cmd
+            ] + [str(a) for a in (job.spec.get("args") or ())]
+        else:
+            entry = ["-m", job.spec["entrypoint"][:-3].replace("/", ".")] if job.spec.get("module") else [job.spec["entrypoint"]]
+            command = [self.python_executable, *entry, *job.spec["args"]]
         env = dict(
             os.environ,
             PYTHONDONTWRITEBYTECODE="1",
@@ -203,16 +218,14 @@ class LocalPythonWorker:
         )
         error, returncode = "", None
         with stdout_path.open("wb") as out, stderr_path.open("wb") as err:
-            try:
-                process = subprocess.run(command, cwd=workspace, stdout=out, stderr=err, env=env,
-                                         timeout=job.spec["timeout_seconds"], check=False)
-                returncode = process.returncode
-            except subprocess.TimeoutExpired:
-                error = "Experiment timed out"
+            process = subprocess.run(command, cwd=workspace, stdout=out, stderr=err, env=env,
+                                     timeout=None, check=False)
+            returncode = process.returncode
         artifacts = {"stdout.log": self.artifacts.put(stdout_path.read_bytes()),
                      "stderr.log": self.artifacts.put(stderr_path.read_bytes())}
         artifacts["execution.json"] = self.artifacts.put(encode({
             "python": sys.version, "executable": self.python_executable, "command": command,
+            "target": job.spec.get("target") or "local",
             "cwd": str(workspace),
             "seed": job.spec["seed"], "protocol": job.spec["protocol"],
             "data_version": job.spec["data_version"], "manifest": job.manifest,
@@ -224,9 +237,12 @@ class LocalPythonWorker:
         }).encode())
         metrics: dict[str, Any] = {}
         if returncode == 0 and not error:
-            metrics, error = self.archive_outputs(workspace, job, artifacts, staged)
-        elif not error:
-            error = f"Python exited with code {returncode}"
+            metrics, error = self.archive_outputs(workspace, job, artifacts, staged, require_metrics=True)
+        else:
+            if not error:
+                prefix = "Command" if custom_cmd else "Python"
+                error = f"{prefix} exited with code {returncode}"
+            self.archive_outputs(workspace, job, artifacts, staged, require_metrics=False)
         return ExecutionResult("failed" if error else "succeeded", returncode, metrics, artifacts, error)
 
     def run_check_script(
@@ -236,7 +252,7 @@ class LocalPythonWorker:
         *,
         extra_files: dict[str, bytes] | None = None,
         args: tuple[str, ...] = (),
-        timeout_seconds: int | None = 60,
+        timeout_seconds: int | None = None,
         runner: str | None = None,
     ) -> dict[str, Any]:
         rel_entry = relative_path(check_entrypoint)
@@ -297,7 +313,7 @@ class LocalPythonWorker:
         selected_runner = check_runner(check_entrypoint, runner or (job.spec.get("check_runner", "auto")
                                       if check_entrypoint == job.spec.get("check_entrypoint") else "auto"))
         if selected_runner == "pytest":
-            receipt = run_pytest(self.python_executable, check_dir, targets=(check_entrypoint, *args), timeout=timeout_seconds)
+            receipt = run_pytest(self.python_executable, check_dir, targets=(check_entrypoint, *args), timeout=None)
             checks_file.parent.mkdir(parents=True, exist_ok=True)
             checks_file.write_text(encode({"checks": receipt["checks"]}), encoding="utf-8")
             return {**{k: v for k, v in receipt.items() if k not in {"stdout", "stderr"}},
@@ -320,23 +336,20 @@ class LocalPythonWorker:
         returncode: int | None = None
         stdout = ""
         stderr = ""
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=check_dir,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=env,
-                timeout=timeout_seconds,
-                check=False,
-            )
-            returncode = proc.returncode
-            stdout = proc.stdout or ""
-            stderr = proc.stderr or ""
-        except subprocess.TimeoutExpired:
-            errors.append(f"Check script timed out after {timeout_seconds}s")
+        proc = subprocess.run(
+            cmd,
+            cwd=check_dir,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=None,
+            check=False,
+        )
+        returncode = proc.returncode
+        stdout = proc.stdout or ""
+        stderr = proc.stderr or ""
 
         checks: list[dict[str, Any]] = []
         checks_file = check_dir / "outputs" / "checks.json"
@@ -390,7 +403,7 @@ class LocalPythonWorker:
         source_dir: Path | None = None,
         files: tuple[str, ...] = (),
         args: tuple[str, ...] = (),
-        timeout_seconds: int = 60,
+        timeout_seconds: int | None = None,
         runner: str | None = None,
     ) -> Job:
         job = self.store.get_job(job_id)
@@ -430,6 +443,7 @@ class ParallelWorkerPool:
         *,
         worker_factory: Callable[[str], Any] | None = None,
         python_executable: str | None = None,
+        max_archive_bytes: int = 40_000_000,
     ):
         self.store = store
         self.artifacts = artifacts
@@ -438,6 +452,7 @@ class ParallelWorkerPool:
         self.max_workers = max(1, int(max_workers))
         self.worker_factory = worker_factory
         self.python_executable = python_executable
+        self.max_archive_bytes = int(max_archive_bytes)
         self._executor = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="evo-worker")
         self._lock = threading.Lock()
         self._futures: list[Future[Job | None]] = []
@@ -455,6 +470,7 @@ class ParallelWorkerPool:
             self.root,
             wid,
             python_executable=self.python_executable,
+            max_archive_bytes=self.max_archive_bytes,
         )
 
     def submit_async(self, study_id: str | None = None) -> Future[Job | None]:

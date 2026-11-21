@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from threading import RLock
 import base64
 import json
+import os
 
 from ..application.contracts import STRING, STRINGS, OBJECT, RECORD, RECORDS, JOB, arguments
 from ..runtime.contracts import Capability, Export, Manifest, Module, Result, ObjectRef, native_factory
@@ -147,7 +148,34 @@ def experiments_factory(ctx):
     from ..system.domain import Study, ExperimentSpec, Job
     services = build_execution_backend(_root(ctx))
     from .local import LocalExperiments
-    backend = LocalExperiments(services)
+
+    raw_targets = dict(ctx.config.get("targets") or {})
+    default_target = str(ctx.config.get("default_target") or "local").strip() or "local"
+    max_archive_bytes = int(ctx.config.get("max_archive_bytes", 40_000_000))
+
+    def _pwd_resolver(tname, tcfg):
+        if tcfg.password:
+            return tcfg.password
+        meta = raw_targets.get(tname) or {}
+        secret_key = meta.get("password_secret_key") or tcfg.password_env
+        if secret_key:
+            try:
+                val = ctx.secrets(secret_key)
+                if val:
+                    return str(val)
+            except Exception:
+                pass
+        if tcfg.password_env:
+            return os.environ.get(tcfg.password_env)
+        return None
+
+    backend = LocalExperiments(
+        services,
+        targets=raw_targets,
+        default_target=default_target,
+        max_archive_bytes=max_archive_bytes,
+        password_resolver=_pwd_resolver,
+    )
     lock = RLock(); pools = {}; scheduled = {}; last_execution = {}
     def materialize(sources):
         from ..system.domain import digest, encode
@@ -196,6 +224,7 @@ def experiments_factory(ctx):
             return backend.list_jobs(incoming.id)
     def close():
         for pool in pools.values(): pool.shutdown()
+        backend.close()
     def list_jobs(call, study_id):
         try: return backend.list_jobs(study_id)
         except KeyError: return []

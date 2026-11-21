@@ -1,7 +1,9 @@
 """Compatibility boundary for the original local services, not kernel policy."""
 import inspect
 import json
+import os
 from pathlib import Path
+import re
 from dataclasses import asdict, is_dataclass
 
 from ..runtime.contracts import Capability, Manifest, Export, Result
@@ -109,15 +111,35 @@ def configure_host(host, config):
     delegations.update(config.role_delegations)
     host.policy = Policy(grants, strict=strict, aliases=aliases, delegations=delegations)
     host.solo_researcher = True
+    target_meta = {}
+    target_passwords = {}
+    for tname, tcfg in (getattr(config, "targets", {}) or {}).items():
+        if hasattr(tcfg, "kind"):
+            pwd = tcfg.password or (os.environ.get(tcfg.password_env) if tcfg.password_env else None)
+            secret_key = f"EVO_TARGET_PASSWORD_{re.sub(r'[^A-Za-z0-9]+', '_', tname).upper()}" if pwd else ""
+            if pwd:
+                target_passwords[secret_key] = pwd
+            target_meta[tname] = {
+                "kind": tcfg.kind, "host": tcfg.host, "port": tcfg.port, "user": tcfg.user,
+                "key_path": tcfg.key_path, "remote_root": tcfg.remote_root, "remote_python": tcfg.remote_python,
+                "max_parallel_workers": tcfg.max_parallel_workers, "max_archive_bytes": tcfg.max_archive_bytes,
+                "gpu_ids": list(tcfg.gpu_ids), "datasets": dict(tcfg.datasets),
+                "allowed_paths": list(tcfg.allowed_paths), "env": dict(tcfg.env),
+                "description": tcfg.description, "password_secret_key": secret_key,
+            }
     host.provider_defaults = {"workspace": str(Path(config.workspace).resolve()),
         "science_python": config.science_python,
-        "experiment_timeout_seconds": config.plugins.harness.experiment_timeout_seconds,
+        "max_archive_bytes": getattr(config.plugins.harness, "max_archive_bytes", 40_000_000),
+        "default_target": getattr(config, "default_target", "local"),
+        "targets": target_meta,
         "mlflow_tracking_uri": config.plugins.harness.mlflow_tracking_uri,
         "model_settings": {"model": config.effective_aux_model(), "max_output_tokens": config.max_output_tokens,
             "request_timeout": config.request_timeout, "max_retries": config.max_retries,
             "thinking": config.thinking, "reasoning_effort": config.reasoning_effort}}
     original_secrets = host.secret_provider
     def sdk_secret(name):
+        if name in target_passwords:
+            return target_passwords[name]
         if name in {"OPENAI_API_KEY", "OPENAI_BASE_URL"}:
             key, base = config.resolved_api_credentials()
             return key if name == "OPENAI_API_KEY" else base

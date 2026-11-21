@@ -11,6 +11,41 @@ from typing import Any
 from ..llm import approximate_tokens, redact_secret
 from ..protocol import BasePlugin, HookContext, RunState
 
+_FOLDED_IMAGE_BLOCK = {
+    "type": "text",
+    "text": "[image omitted from older context; re-inspect with view_image if needed]",
+}
+
+
+def _has_image_url(message: dict[str, Any]) -> bool:
+    content = message.get("content")
+    return isinstance(content, list) and any(
+        isinstance(block, dict) and block.get("type") == "image_url"
+        for block in content
+    )
+
+
+def _fold_image_content(content: Any) -> Any:
+    if not isinstance(content, list):
+        return content
+    folded: list[Any] = []
+    for block in content:
+        if isinstance(block, dict) and block.get("type") == "image_url":
+            folded.append(dict(_FOLDED_IMAGE_BLOCK))
+        else:
+            folded.append(block)
+    return folded
+
+
+def _sanitize_messages_for_summary(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    sanitized: list[dict[str, Any]] = []
+    for msg in messages:
+        if _has_image_url(msg):
+            sanitized.append({**msg, "content": _fold_image_content(msg.get("content"))})
+        else:
+            sanitized.append(msg)
+    return sanitized
+
 SUMMARY_PROMPT = (
     "You are compacting an ongoing autonomous research session.\n"
     "Summarize the older messages concisely in structured bullet points preserving:\n"
@@ -182,7 +217,8 @@ class ContextCompactorPlugin(BasePlugin):
         from ..runtime.checkpoint import write_checkpoint
 
         older = state.messages[1:split]
-        reference = self._archive(ctx, json.dumps(older, ensure_ascii=False))
+        older_clean = _sanitize_messages_for_summary(older)
+        reference = self._archive(ctx, json.dumps(older_clean, ensure_ascii=False))
         previous = state.metadata.get("working_summary") or {}
         summary = previous.get("text", "")
         budget = ctx.config.plugins.budget
@@ -196,7 +232,7 @@ class ContextCompactorPlugin(BasePlugin):
         if within_budget:
             # The complete transcript remains addressable. Prefer the beginning and
             # end if the auxiliary model cannot take all of the archived turns.
-            serialized = json.dumps(older, ensure_ascii=False)
+            serialized = json.dumps(older_clean, ensure_ascii=False)
             cap = max(8000, min(120000, ctx.config.plugins.compactor.context_limit_tokens * 2))
             if len(serialized) > cap:
                 serialized = serialized[:cap // 2] + "\n[Middle in archive]\n" + serialized[-cap // 2:]
@@ -220,7 +256,9 @@ class ContextCompactorPlugin(BasePlugin):
                 ctx.emit_event("context_summary_failed", error_type=type(exc).__name__)
         handoff = {"text": summary, "archive": reference, "status": status, "turn": state.model_calls}
         state.metadata["working_summary"] = handoff
-        write_checkpoint(ctx.run_dir / "working_summary.json", handoff, getattr(ctx.llm_client, "api_key", None))
+        api_key = getattr(ctx.llm_client, "api_key", None)
+        secrets = ctx.config.secrets_to_redact(api_key) if hasattr(ctx.config, "secrets_to_redact") else api_key
+        write_checkpoint(ctx.run_dir / "working_summary.json", handoff, secrets)
         body = summary or "Use the refreshed study progress index for recorded evidence and unresolved work."
         state.messages[1:split] = [{
             "role": "user", "content": f"Research handoff from earlier turns:\n{body}\n"
@@ -233,12 +271,17 @@ class ContextCompactorPlugin(BasePlugin):
         recent = [dict(message) for message in state.messages]
         last_assistant = next((i for i in range(len(recent) - 1, 0, -1) if recent[i]["role"] == "assistant"), -1)
         keep_tools = max(2, int(ctx.config.plugins.compactor.keep_recent_tools))
+        keep_images = max(0, int(getattr(ctx.config.plugins.compactor, "keep_recent_images", 2)))
         tool_call_turns = [
             idx for idx, msg in enumerate(recent)
             if idx >= 1 and msg.get("role") == "assistant" and msg.get("tool_calls")
         ]
         recent_cutoff = tool_call_turns[-keep_tools] if len(tool_call_turns) > keep_tools else 1
+        image_turns = [idx for idx, msg in enumerate(recent) if idx >= 1 and _has_image_url(msg)]
+        fold_image_indices = set(image_turns[:-keep_images]) if keep_images > 0 else set(image_turns)
         for i, message in enumerate(recent[1:], start=1):
+            if i in fold_image_indices:
+                message["content"] = _fold_image_content(message.get("content"))
             tool_inline_cap = 12000 if message.get("name") == "read_file" else 4000
             if message["role"] == "tool" and len(str(message.get("content") or "")) > tool_inline_cap:
                 content = message["content"]
@@ -330,7 +373,7 @@ class ContextCompactorPlugin(BasePlugin):
         to_summarize = state.messages[1:split_at]
         tail = state.messages[split_at:]
 
-        serialized = json.dumps(to_summarize, ensure_ascii=False, default=str)
+        serialized = json.dumps(_sanitize_messages_for_summary(to_summarize), ensure_ascii=False, default=str)
         if len(serialized) > 90_000:
             serialized = serialized[:45_000] + "\n...[middle omitted]...\n" + serialized[-45_000:]
 

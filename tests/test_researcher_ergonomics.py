@@ -341,7 +341,6 @@ def test_nested_metrics_path_aliases_forwarded_options_and_compact_verify(tmp_pa
                         metrics=["recall"],
                         entrypoint="pkg/nested_exp.py",
                         files=["pkg/__init__.py", "pkg/nested_exp.py", "checker.py"],
-                        timeout_seconds=120,
                         parent_id=base_id,
                         metrics_path="outputs/nested_metrics.json",
                         check_runner="checks_json",
@@ -356,7 +355,7 @@ def test_nested_metrics_path_aliases_forwarded_options_and_compact_verify(tmp_pa
                 assert set(nested_brief["metric_keys"]) == {"meta", "datasets"}
                 assert nested_brief["results_dir"] == f"results/{nested_id}"
                 assert nested_brief["metrics_file"] == f"results/{nested_id}/nested_metrics.json"
-                assert nested_brief["timeout_seconds"] == 120
+                assert "timeout_seconds" not in nested_brief
                 assert nested_brief["parent_id"] == base_id
                 assert "verification_hint" in nested_brief
                 assert f"results/{nested_id}/nested_metrics.json" in nested_brief["artifact_files"]
@@ -383,7 +382,7 @@ def test_nested_metrics_path_aliases_forwarded_options_and_compact_verify(tmp_pa
     run_dir = Path(cfg.run_dir)
     snap = SqliteResearchStore(run_dir / "system/research.sqlite3").snapshot(res.study_id)
     nested_job = next(j for j in snap["jobs"] if j["id"] == nested_id)
-    assert nested_job["spec"]["timeout_seconds"] == 120
+    assert nested_job["spec"]["timeout_seconds"] is None
     assert nested_job["spec"]["parent_id"] == base_id
     assert nested_job["spec"]["metrics_path"] == "outputs/nested_metrics.json"
     assert nested_job["spec"]["check_runner"] == "checks_json"

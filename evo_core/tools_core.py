@@ -162,10 +162,40 @@ def build_core_tools(state: RunState, ctx: HookContext) -> list[ToolDef]:
             + (f"\nSnippet:\n{snippet}" if snippet else "")
         )
 
-    def execute(command: str, timeout: int | None = None, purpose: str | None = None,
-                experiment_ids: list[str] | None = None) -> str:
-        _rc, output = sandbox.execute(command, timeout=timeout)
-        return output
+    def execute(
+        command: str,
+        purpose: str | None = None,
+        experiment_ids: list[str] | None = None,
+        target: str | None = None,
+    ) -> str:
+        from .application.targets import get_ssh_manager, resolve_target
+        from .sandbox import validate_command
+
+        err = validate_command(command, dangerous=sandbox.dangerous)
+        if err:
+            return err
+        target_name, tcfg = resolve_target(ctx, target)
+        mod_reg = getattr(ctx, "module_registry", None)
+        has_proc_mod = mod_reg is not None and mod_reg.has_capability("process.execute")
+        provider_id = mod_reg.provider("process.execute") if has_proc_mod else ""
+        if has_proc_mod and (target_name != "local" or not str(provider_id).endswith("ssh_remote")):
+            res = mod_reg.service("process.execute").execute(
+                command=command,
+                target=target_name,
+            )
+            if isinstance(res, dict):
+                return str(res.get("output") or res.get("stdout") or "")
+            return str(res)
+        if target_name == "local" and tcfg.kind == "local":
+            _rc, output = sandbox.execute(command)
+            return output
+        if tcfg.kind == "ssh":
+            mgr = get_ssh_manager(ctx)
+            if mgr is None:
+                return f"[Error] SSH target '{target_name}' could not be initialized."
+            _rc, output = mgr.execute(target_name, command)
+            return output
+        return f"[Error] Unsupported target kind '{tcfg.kind}' for target '{target_name}'."
 
     def run_in_background(command: str, name: str | None = None) -> str:
         _pid, msg = bg.launch(command, name=name)
@@ -262,18 +292,17 @@ def build_core_tools(state: RunState, ctx: HookContext) -> list[ToolDef]:
         ToolDef(
             name="execute",
             description=(
-                "Run a shell command in the workspace root (cwd='.'). "
-                "When harness is enabled, declare purpose=environment/setup/test/debug/analysis. "
-                "Formal measurements, calibration and sweeps MUST use run_experiment / submit_experiment. "
-                "Debug/environment commands are limited to 60s."
+                "Run a shell command in the local workspace root (target='local') or remote target scratch directory "
+                "(target=<name>) with no forced execution timeout. When harness is enabled, declare "
+                "purpose=environment/setup/test/debug/analysis."
             ),
             parameters={
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "Shell command to execute."},
-                    "timeout": {"type": "integer", "description": "Optional timeout in seconds (1-3600)."},
                     "purpose": {"type": "string", "enum": ["environment", "setup", "test", "debug", "analysis", "experiment"]},
                     "experiment_ids": {"type": "array", "items": {"type": "string"}, "description": "Completed ledger experiments used by analysis."},
+                    "target": {"type": "string", "description": "Optional execution target name (default: configured default_target, e.g. 'local' or an SSH target name)."},
                 },
                 "required": ["command"],
             },

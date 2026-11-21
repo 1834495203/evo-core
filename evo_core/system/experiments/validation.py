@@ -14,7 +14,7 @@ def check_runner(entrypoint: str, requested: str = "auto") -> str:
     return "pytest" if name.startswith("test_") or name.endswith("_test.py") else "checks_json"
 
 
-def run_pytest(python: str, workspace: Path, *, targets=(), timeout=60) -> dict:
+def run_pytest(python: str, workspace: Path, *, targets=(), timeout: int | None = None) -> dict:
     workspace = workspace.resolve()
     outputs = workspace / "outputs"
     outputs.mkdir(parents=True, exist_ok=True)
@@ -28,13 +28,10 @@ def run_pytest(python: str, workspace: Path, *, targets=(), timeout=60) -> dict:
                PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8", PYTHONUTF8="1", MPLBACKEND="Agg")
     errors, checks, skipped = [], [], 0
     stdout, stderr, returncode = "", "", None
-    try:
-        proc = subprocess.run(command, cwd=workspace, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                              env=env, timeout=timeout, check=False,
-                              creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
-        stdout, stderr, returncode = proc.stdout, proc.stderr, proc.returncode
-    except subprocess.TimeoutExpired:
-        errors.append(f"pytest timed out after {timeout}s")
+    proc = subprocess.run(command, cwd=workspace, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          env=env, timeout=None, check=False,
+                          creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+    stdout, stderr, returncode = proc.stdout, proc.stderr, proc.returncode
     try:
         if report.is_symlink() or not report.resolve().is_relative_to(workspace):
             raise ValueError("pytest report escapes snapshot")

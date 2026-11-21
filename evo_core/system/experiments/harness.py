@@ -21,14 +21,25 @@ class LocalExperimentHarness:
             raise ValueError("Purpose, protocol, data version and request key are required")
         if spec.timeout_seconds is not None and (type(spec.timeout_seconds) is not int or spec.timeout_seconds < 1):
             raise ValueError("Executor timeout must be positive or null for no time limit")
-        relative_path(spec.entrypoint)
+        cmd = tuple(str(c) for c in (spec.command or ()) if str(c))
+        clean_target = str(spec.target or "").strip()
+        if not spec.files:
+            raise ValueError("At least one source file must be frozen in files")
         metric_path = relative_path(spec.metrics_path)
         if len(metric_path.parts) < 2 or metric_path.parts[0] not in {"outputs", "results"} or metric_path.suffix != ".json":
             raise ValueError("metrics_path must be a JSON file under outputs/ or results/")
         if any(name.startswith("results/") for name in spec.files):
             raise ValueError("Prior results cannot be included in source snapshots")
-        if not spec.entrypoint.endswith(".py") or spec.entrypoint not in spec.files:
-            raise ValueError("The Python entrypoint must be one of the frozen source files")
+        if cmd:
+            entry_val = spec.entrypoint.strip() if spec.entrypoint else spec.files[0]
+            relative_path(entry_val)
+            if entry_val not in spec.files:
+                raise ValueError("The command entrypoint must be one of the frozen source files")
+        else:
+            entry_val = spec.entrypoint
+            relative_path(entry_val)
+            if not entry_val.endswith(".py") or entry_val not in spec.files:
+                raise ValueError("The Python entrypoint must be one of the frozen source files")
         if spec.check_entrypoint:
             from .validation import check_runner
             check_runner(spec.check_entrypoint, spec.check_runner)
@@ -57,7 +68,16 @@ class LocalExperimentHarness:
                 input_ids.append(src_job.id)
         parent = self.store.resolve_job(spec.parent_id, study_id=study_id).id if spec.parent_id else None
         assets = tuple(dict(a) for a in (spec.data_assets or ()))
-        spec = replace(spec, name=experiment_name(spec.name), input_jobs=tuple(input_ids), parent_id=parent, data_assets=assets)
+        spec = replace(
+            spec,
+            name=experiment_name(spec.name),
+            entrypoint=entry_val,
+            input_jobs=tuple(input_ids),
+            parent_id=parent,
+            data_assets=assets,
+            target=clean_target,
+            command=cmd,
+        )
         manifest = self.artifacts.freeze(Path(spec.source_dir), spec.files)
         if expected_manifest is not None and manifest != expected_manifest:
             raise ValueError("Source changed while freezing the approved submission")

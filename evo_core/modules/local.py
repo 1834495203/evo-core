@@ -520,14 +520,76 @@ def experiments_factory(ctx, registry, options):
             queries=ResearchQueries(store),
             tracker=ExperimentTracker(exp_root / "tracking"),
         )
-    return LocalExperiments(services)
+    host = getattr(registry, "host", None)
+    defaults = dict(getattr(host, "provider_defaults", {}) or {})
+    secret_provider = getattr(host, "secret_provider", None)
+
+    def _pwd_resolver(tname, tcfg):
+        if tcfg.password:
+            return tcfg.password
+        meta = (defaults.get("targets") or {}).get(tname) or {}
+        secret_key = meta.get("password_secret_key") or tcfg.password_env
+        if secret_key and callable(secret_provider):
+            try:
+                val = secret_provider(secret_key)
+                if val:
+                    return str(val)
+            except Exception:
+                pass
+        if tcfg.password_env:
+            return os.environ.get(tcfg.password_env)
+        return None
+
+    return LocalExperiments(
+        services,
+        targets=options.get("targets", defaults.get("targets")),
+        default_target=options.get("default_target", defaults.get("default_target", "local")),
+        max_archive_bytes=int(options.get("max_archive_bytes", defaults.get("max_archive_bytes", 40_000_000))),
+        password_resolver=_pwd_resolver if callable(secret_provider) else None,
+    )
 
 
 class LocalExperiments:
-    """Adapter around the existing freeze/queue and local/Docker workers."""
-    def __init__(self, services):
+    """Adapter around the existing freeze/queue and local/Docker/SSH workers."""
+    def __init__(
+        self,
+        services,
+        *,
+        targets=None,
+        default_target: str = "local",
+        max_archive_bytes: int = 40_000_000,
+        password_resolver=None,
+        transport_factory=None,
+    ):
+        from ..application.targets import coerce_target_config
+
         self.backend = services.harness
         self.services = services
+        self.default_target = str(default_target or "local").strip() or "local"
+        self.max_archive_bytes = int(max_archive_bytes)
+        self.targets = {
+            str(k): coerce_target_config(v)
+            for k, v in (targets or {}).items()
+        }
+        self._password_resolver = password_resolver
+        self._transport_factory = transport_factory
+        self._ssh_manager = None
+
+    def _ensure_ssh_manager(self):
+        if self._ssh_manager is None and any(cfg.kind == "ssh" for cfg in self.targets.values()):
+            from .ssh_remote import SSHRemoteManager
+
+            self._ssh_manager = SSHRemoteManager(
+                targets=self.targets,
+                password_resolver=self._password_resolver,
+                transport_factory=self._transport_factory,
+            )
+        return self._ssh_manager
+
+    def close(self):
+        if self._ssh_manager is not None:
+            self._ssh_manager.close_all()
+            self._ssh_manager = None
 
     def submit(self, *args, **kwargs):
         return self.backend.submit(*args, **kwargs)
@@ -564,9 +626,24 @@ class LocalExperiments:
     def list_jobs(self, study_id: str) -> list[dict]:
         return list(self.services.store.snapshot(study_id)["jobs"])
 
-    def verify(self, job_id: str, check_entrypoint: str, *, source_dir=None, files=(), args=(), timeout_seconds: int | None = 60, python_executable: str | None = None, runner: str | None = None):
-        job_id = self.resolve(job_id).id
-        worker = self.worker("checker", python_executable=python_executable)
+    def verify(self, job_id: str, check_entrypoint: str, *, source_dir=None, files=(), args=(), timeout_seconds: int | None = None, python_executable: str | None = None, runner: str | None = None):
+        job = self.resolve(job_id)
+        job_id = job.id
+        target_name = str(job.spec.get("target") or self.default_target or "local").strip() or "local"
+        tcfg = self.targets.get(target_name)
+        if tcfg is not None and tcfg.kind == "ssh":
+            ssh_mgr = self._ensure_ssh_manager()
+            if ssh_mgr is None:
+                raise RuntimeError(f"SSH target '{target_name}' is not configured")
+            worker = ssh_mgr.worker(
+                self.services.store,
+                self.services.artifacts,
+                target_name,
+                "checker",
+                max_archive_bytes=min(self.max_archive_bytes, int(tcfg.max_archive_bytes)),
+            )
+        else:
+            worker = self.worker("checker", python_executable=python_executable)
         return worker.verify_job(
             job_id,
             check_entrypoint,
@@ -593,23 +670,39 @@ class LocalExperiments:
                 pass
         return record or {"id": "", "kind": kind, "text": note, "details": {"refs": [job_id]}}
 
-    def worker(self, worker_id, *, python_executable=None):
+    def worker(self, worker_id, *, python_executable=None, max_archive_bytes=None):
         from ..system.experiments.worker import LocalPythonWorker
         s = self.services
+        cap = int(max_archive_bytes if max_archive_bytes is not None else self.max_archive_bytes)
         return LocalPythonWorker(s.store, s.artifacts, s.root / "executions", worker_id,
-                                 python_executable=python_executable)
+                                 python_executable=python_executable, max_archive_bytes=cap)
 
-    def worker_pool(self, max_workers=2, *, executor="local", python_executable=None):
+    def worker_pool(self, max_workers=2, *, executor="local", python_executable=None, max_archive_bytes=None):
         from ..system.experiments.worker import ParallelWorkerPool
         s = self.services
-        kwargs = {}
+        cap = int(max_archive_bytes if max_archive_bytes is not None else self.max_archive_bytes)
+        if executor == "ssh" or any(cfg.kind == "ssh" for cfg in self.targets.values()):
+            from .ssh_remote import HybridWorkerPool
+
+            return HybridWorkerPool(
+                s.store,
+                s.artifacts,
+                s.root / "executions",
+                local_workers=max_workers,
+                python_executable=python_executable,
+                max_archive_bytes=cap,
+                ssh_manager=self._ensure_ssh_manager(),
+                default_target=self.default_target,
+                targets=self.targets,
+            )
+        kwargs = {"max_archive_bytes": cap}
         if executor == "docker":
             from ..system.experiments.docker_worker import DockerExperimentWorker
             kwargs["worker_factory"] = lambda wid: DockerExperimentWorker(s.store, s.artifacts,
                 s.root / "executions", wid, python_executable=python_executable)
         elif executor != "local":
             raise ValueError("Unsupported executor")
-        return ParallelWorkerPool(s.store,s.artifacts,s.root / "executions",max_workers=max_workers,
+        return ParallelWorkerPool(s.store, s.artifacts, s.root / "executions", max_workers=max_workers,
                                   python_executable=python_executable, **kwargs)
 
 

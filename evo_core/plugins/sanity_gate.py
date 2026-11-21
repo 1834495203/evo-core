@@ -58,9 +58,18 @@ class SanityGatePlugin(BasePlugin):
 
         if tool_name == "submit_experiment":
             if scfg.check_python_syntax:
-                files = {*arguments.get("files", []), arguments.get("entrypoint"), arguments.get("check_entrypoint")}
+                from ..application.execution import _expand_workspace_files
+                raw = [
+                    *(arguments.get("files") or ()),
+                    arguments.get("entrypoint"),
+                    arguments.get("check_entrypoint"),
+                ]
+                expanded = _expand_workspace_files(ctx.workspace, [str(x) for x in raw if x])
                 try:
-                    for name in sorted(n for n in files if n and n.endswith(".py")):
+                    for name in sorted(
+                        n for n in expanded
+                        if n and n.endswith(".py") and not n.startswith(("results/", "inputs/"))
+                    ):
                         target = ctx.sandbox.resolve_path(name)
                         ast.parse(target.read_bytes(), filename=name)
                 except (SyntaxError, OSError, ValueError) as exc:

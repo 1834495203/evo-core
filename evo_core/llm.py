@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import random
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -39,10 +40,15 @@ class LLMResponse:
     raw_assistant_message: dict[str, Any] = field(default_factory=dict)
 
 
-def redact_secret(text: str, secret: str | None) -> str:
+def redact_secret(text: str, secret: str | Iterable[str] | None) -> str:
     if not secret or not text:
         return text
-    return text.replace(secret, "[REDACTED_API_KEY]")
+    secrets = [secret] if isinstance(secret, str) else [str(s) for s in secret if s]
+    out = text
+    for item in sorted(set(secrets), key=len, reverse=True):
+        if item:
+            out = out.replace(item, "[REDACTED_API_KEY]")
+    return out
 
 
 def approximate_tokens(messages: list[dict[str, Any]]) -> int:
@@ -52,6 +58,14 @@ def approximate_tokens(messages: list[dict[str, Any]]) -> int:
         content = msg.get("content")
         if isinstance(content, str):
             total_chars += len(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    total_chars += 3500
+                elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                    total_chars += len(part["text"])
+                else:
+                    total_chars += len(json.dumps(part, ensure_ascii=False, default=str))
         elif content is not None:
             total_chars += len(json.dumps(content, ensure_ascii=False, default=str))
         if msg.get("tool_calls"):
@@ -239,16 +253,21 @@ class ChatClient:
         )
 
         last_exc: Exception | None = None
-        for attempt in range(self.max_retries + 1):
+        network_errors = (APIConnectionError, APITimeoutError, httpx.TransportError)
+        max_attempts = max(self.max_retries, 6) if self.max_retries > 0 else 0
+        for attempt in range(max_attempts + 1):
             try:
                 raw = self._client.chat.completions.create(**kwargs)
                 return self._parse_response(raw, preserve_reasoning=preserve_reasoning)
             except Exception as exc:
                 last_exc = exc
-                if attempt >= self.max_retries or not self._should_retry(exc):
+                is_net_err = isinstance(exc, network_errors)
+                limit = max_attempts if is_net_err else self.max_retries
+                if attempt >= limit or not self._should_retry(exc):
                     msg = redact_secret(str(exc), self.api_key)
                     raise RuntimeError(f"LLM request failed ({type(exc).__name__}): {msg}") from exc
-                wait = min(45.0, (2.0 ** attempt) + random.uniform(0.1, 1.0))
+                base_delay = (2.0 ** attempt) * (2.0 if is_net_err else 1.0)
+                wait = min(60.0 if is_net_err else 45.0, base_delay + random.uniform(0.1, 1.0))
                 time.sleep(wait)
 
         raise RuntimeError(f"LLM request failed: {redact_secret(str(last_exc), self.api_key)}")

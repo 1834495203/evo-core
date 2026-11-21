@@ -66,6 +66,8 @@ def mount_data_assets(data_assets: list[dict[str, Any]] | tuple[dict[str, Any], 
     staged: dict[str, str] = {}
     summary: list[dict[str, Any]] = []
     for asset in assets:
+        if asset.get("location") == "remote":
+            continue
         mount_rel = relative_path(_clean_rel(asset["mount_path"]))
         blob_root_raw = asset.get("blob_root")
         if not blob_root_raw:
@@ -233,6 +235,8 @@ class DatasetStore:
                     "name": clean_name,
                     "version": str(version or "").strip(),
                     "kind": kind,
+                    "target": "local",
+                    "location": "local",
                     "mount_path": eff_mount,
                     "source_path": str(src),
                     "blob_root": str(blob_root),
@@ -240,6 +244,90 @@ class DatasetStore:
                     "size_bytes": total_bytes,
                     "file_count": len(files_meta),
                     "files": files_meta,
+                    "created_at": now(),
+                }
+                db.execute(
+                    "INSERT INTO datasets VALUES(?,?,?,?,?)",
+                    (asset_id, name_key, bundle_sha, eff_mount, json.dumps(record, ensure_ascii=False, sort_keys=True)),
+                )
+                db.commit()
+                return record
+            except BaseException:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+
+    def register_remote(
+        self,
+        remote_path: str,
+        *,
+        target: str,
+        name: str = "",
+        version: str = "",
+        mount_path: str = "",
+        sha256_hex: str = "",
+        size_bytes: int = 0,
+        file_count: int = 1,
+        kind: str = "dir",
+    ) -> dict[str, Any]:
+        target_name = str(target or "").strip()
+        if not target_name or target_name == "local":
+            raise ValueError("Remote dataset requires a non-local target name")
+        rpath = str(remote_path or "").strip()
+        if not rpath:
+            raise ValueError("Remote dataset path cannot be empty")
+        clean_name = _normalize_name(name)
+        name_key = clean_name.casefold() if clean_name else None
+        tail = rpath.rstrip("/").rsplit("/", 1)[-1] or "dataset"
+        eff_mount = relative_path(_clean_rel(mount_path) if mount_path else f"data/{tail}").as_posix()
+        bundle_sha = sha256_hex or sha256(
+            json.dumps({"target": target_name, "remote_path": rpath, "kind": kind}, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+
+        with closing(self._connect(write=True)) as db:
+            try:
+                if name_key:
+                    existing_named = db.execute("SELECT body FROM datasets WHERE name_key=?", (name_key,)).fetchone()
+                    if existing_named is not None:
+                        existing = json.loads(existing_named["body"])
+                        if (
+                            existing.get("target", "local") == target_name
+                            and existing.get("remote_path") == rpath
+                            and existing["mount_path"] == eff_mount
+                        ):
+                            db.commit()
+                            return existing
+                        raise ValueError(f"Dataset name '{clean_name}' already exists with different target/path/mount_path")
+                else:
+                    row = db.execute(
+                        "SELECT body FROM datasets WHERE sha256=? AND mount_path=? AND name_key IS NULL",
+                        (bundle_sha, eff_mount),
+                    ).fetchone()
+                    if row is not None:
+                        existing = json.loads(row["body"])
+                        if existing.get("target") == target_name and existing.get("remote_path") == rpath:
+                            db.commit()
+                            return existing
+
+                db.execute("INSERT OR IGNORE INTO counters VALUES('data-', 0)")
+                db.execute("UPDATE counters SET val = val + 1 WHERE prefix='data-'")
+                num = db.execute("SELECT val FROM counters WHERE prefix='data-'").fetchone()[0]
+                asset_id = f"data-{num}"
+                record = {
+                    "id": asset_id,
+                    "name": clean_name,
+                    "version": str(version or "").strip(),
+                    "kind": kind,
+                    "target": target_name,
+                    "location": "remote",
+                    "mount_path": eff_mount,
+                    "source_path": rpath,
+                    "remote_path": rpath,
+                    "blob_root": "",
+                    "sha256": bundle_sha,
+                    "size_bytes": int(size_bytes),
+                    "file_count": int(file_count),
+                    "files": {},
                     "created_at": now(),
                 }
                 db.execute(

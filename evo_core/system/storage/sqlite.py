@@ -159,6 +159,18 @@ class SqliteResearchStore:
             self.event(db, study.id, kind, document(updated))
             return updated
 
+    @staticmethod
+    def _used_budget_in(db: sqlite3.Connection, study_id: str) -> tuple[int, int]:
+        jobs_used = db.execute(
+            "SELECT count(*) FROM jobs WHERE study_id=? AND status!='failed'",
+            (study_id,),
+        ).fetchone()[0]
+        pending = db.execute(
+            "SELECT count(*) FROM execution_reservations WHERE study_id=? AND job_id IS NULL",
+            (study_id,),
+        ).fetchone()[0]
+        return jobs_used + pending, pending
+
     def enqueue(self, job: Job, *, expected_revision: int | None = None) -> Job:
         with self.connection(write=True) as db:
             study = self.study_in(db, job.study_id)
@@ -173,7 +185,7 @@ class SqliteResearchStore:
                 raise ConflictError("Stale experiment proposal")
             if study.status != "running" or study.plan_version != job.plan_version:
                 raise ConflictError("Study is paused or experiment uses an obsolete plan")
-            count = db.execute("SELECT count(*) FROM jobs WHERE study_id=?", (study.id,)).fetchone()[0]
+            count, _ = self._used_budget_in(db, study.id)
             if study.max_experiments is not None and count >= study.max_experiments:
                 raise ValueError("Experiment budget exhausted; analyze existing evidence and report")
             name = experiment_name(job.spec.get("name", ""))
@@ -220,8 +232,7 @@ class SqliteResearchStore:
             if name and (db.execute("SELECT 1 FROM experiment_names WHERE study_id=? AND name_key=?", (study_id, name_key)).fetchone()
                          or db.execute("SELECT 1 FROM submission_names WHERE study_id=? AND name_key=?", (study_id, name_key)).fetchone()):
                 raise ConflictError(f"Experiment name already exists in this study: {name!r}; choose a different name")
-            count = db.execute("SELECT count(*) FROM jobs WHERE study_id=?", (study_id,)).fetchone()[0]
-            count += db.execute("SELECT count(*) FROM execution_reservations WHERE study_id=? AND job_id IS NULL", (study_id,)).fetchone()[0]
+            count, _ = self._used_budget_in(db, study_id)
             if study.max_experiments is not None and count >= study.max_experiments:
                 raise ValueError("Experiment budget exhausted; analyze existing evidence and report")
             db.execute("INSERT INTO execution_reservations VALUES(?,?,?,?,NULL)", (study_id, request_key, owner, fingerprint))
@@ -352,12 +363,19 @@ class SqliteResearchStore:
                 resolved.append(row[0] if row else ref)
         return tuple(dict.fromkeys(resolved))
 
-    def claim(self, worker_id: str, study_id: str | None = None) -> Job | None:
+    def claim(
+        self,
+        worker_id: str,
+        study_id: str | None = None,
+        targets: tuple[str, ...] | set[str] | frozenset[str] | None = None,
+    ) -> Job | None:
         with self.connection(write=True) as db:
             rows = db.execute("SELECT body FROM jobs WHERE status='queued' AND (? IS NULL OR study_id=?) ORDER BY rowid",
                               (study_id, study_id)).fetchall()
             for row in rows:
                 job = job_from(json.loads(row[0]))
+                if targets is not None and (job.spec.get("target") or "local") not in targets:
+                    continue
                 study = self.study_in(db, job.study_id)
                 if study.status != "running":
                     continue
@@ -433,9 +451,7 @@ class SqliteResearchStore:
             for table in ("records", "jobs", "commands"):
                 data[table] = [json.loads(r[0]) for r in db.execute(
                     f"SELECT body FROM {table} WHERE study_id=? ORDER BY rowid", (study_id,))]
-            pending = db.execute("SELECT count(*) FROM execution_reservations WHERE study_id=? AND job_id IS NULL",
-                                 (study_id,)).fetchone()[0]
-            used = len(data["jobs"]) + pending
+            used, pending = self._used_budget_in(db, study_id)
             data["experiment_budget"] = {"limit": study.max_experiments, "used": used, "pending_reservations": pending,
                                          "remaining": None if study.max_experiments is None else max(0, study.max_experiments - used)}
             data["event_cursor"] = db.execute(
