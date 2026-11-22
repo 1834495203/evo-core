@@ -122,9 +122,9 @@ class ResearcherTools:
         self.initial_context_pending = True
         self.last_progress_archive = ""
 
-    def search_workspace_text(self, query, path=".", reference="", limit=12, case_sensitive=False):
+    def search_workspace_text(self, query, path=".", reference="", limit=12, case_sensitive=False, target="local"):
         """Search text and return immutable references for workspace matches."""
-        return search_text(self.ctx, query, path, reference, limit, case_sensitive)
+        return search_text(self.ctx, query, path, reference, limit, case_sensitive, target=target)
 
     def run_experiment(
         self,
@@ -899,13 +899,13 @@ class ResearcherTools:
             self.read_evidence, ("notes.read", "experiment.read"), {"reference": string, "query": string,
             "scope": {"enum": ["study", "project"]}, "file_path": string, "limit": integer,
             "offset": integer, "max_chars": integer, "view": {"enum": ["auto", "overview", "content"]}})
-        add("search_text", "Find literal text in workspace files or an archived artifact. Results include a pinned artifact reference, "
+        add("search_text", "Find literal text in workspace files (target='local' or a remote target) or an archived artifact. Results include a pinned artifact reference, "
             "line, match offset and a nearby read offset. Pass the reference and read_offset to read_evidence, then attach useful notes "
             "with record_note(document_ref=...).",
             self.search_workspace_text, ("workspace.read",),
             {"query": string, "path": string, "reference": string, "limit": integer,
-             "case_sensitive": boolean}, ("query",))
-        tools.extend(self.registry[name] for name in ("ls", "read_file", "write_file", "edit_file", "execute") if name in self.registry)
+             "case_sensitive": boolean, "target": string}, ("query",))
+        tools.extend(self.registry[name] for name in ("ls", "read_file", "write_file", "edit_file", "execute", "read_skill") if name in self.registry)
         if bool(getattr(getattr(self.ctx, "config", None), "vision", False)):
             add(
                 "view_image",

@@ -10,6 +10,11 @@ Follow these three rules throughout every research run.
 ## 1. Strict Workspace Confinement (Read-Only Outside Workspace)
 
 - **All writes stay inside the current workspace**: Datasets, pretrained weights, downloaded papers, caches, and temporary files must be saved inside the workspace (e.g., `./data/`, `./assets/`, `./papers/`, `./.cache/`, `./.tmp/`).
+- **Isolate Python packages inside a workspace `.venv`**: Never `pip install` into the global/system Python (e.g. `/root/miniconda3`). Create a workspace virtual environment inheriting system PyTorch/CUDA:
+  ```bash
+  /root/miniconda3/bin/python -m venv --system-site-packages .venv
+  ```
+  Install new dependencies into `./.venv/bin/python -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple ...` (with `PIP_CACHE_DIR="$PWD/.cache/pip"`), and pass `command: ["./.venv/bin/python", ...]` (or add `.venv` `site-packages` to `sys.path`) when running experiments/diagnostics.
 - **Redirect implicit caches**: Before running Python, pip, or training/eval commands on local or remote targets, explicitly bind cache/temp environment variables into the workspace:
   ```bash
   mkdir -p .cache/torch .cache/hf .cache/pip .tmp
@@ -25,12 +30,17 @@ Follow these three rules throughout every research run.
 
 ## 2. Asynchronous Execution & Live Log Monitoring
 
-- **Do not block blindly on long tasks**:
-  - For experiments and diagnostics, launch asynchronously (`run_experiment` or `run_diagnostic` with `wait=False`).
+- **Never block blindly on large sweeps**:
+  - For experiments and diagnostics, always launch asynchronously (`run_experiment(..., wait=false)` or `run_diagnostic(..., wait=false)`) unless it is a < 1 minute smoke check.
+  - Split large experiment matrices into smaller independent jobs (so a single failure or early insight does not waste an entire 30–60 minute batch), and use the waiting time to read papers, analyze completed results, or prepare the next script.
   - Monitor live progress (`stdout_tail` / `stderr_tail`) with `read_evidence(reference=...)` or bounded `wait_for_evidence(..., wait_seconds=60..120)` so you can catch NaNs, loss explosions, or OOMs early.
-- **Background shell commands**:
+- **Keep smoke tests and math checks out of `run_experiment`**:
+  - Use `run_diagnostic(kind="test"|"debug", ...)` for unit tests, shape checks, and synthetic toy diagnostics. Reserve `run_experiment` for real scientific baselines, ablations, and transfer evaluations.
+- **Inspecting remote files**:
+  - When reading cloned repos or files created on a remote target (e.g. `gpu1`), pass `target="gpu1"` directly to `ls`, `read_file`, or `search_text` instead of dumping files with `sed` or `cat` via `execute`.
+- **Background shell commands & package installs**:
   - On local targets, use `run_in_background` and poll live output with `check_process` (and `stop_process` if needed).
-  - On remote SSH targets where `execute` is synchronous, prefer `run_diagnostic(..., wait=False)` + `read_evidence` for long preprocessing/download scripts; if using shell backgrounding, redirect logs inside `./.tmp/<task>.log` and inspect with `tail -n 40 ./.tmp/<task>.log` rather than long `sleep` loops.
+  - On remote SSH targets where `execute` is synchronous, always run long preprocessing, dataset download, or `pip install` scripts via `run_diagnostic(..., wait=False)` + `read_evidence` (or redirect logs to `./.tmp/<task>.log` and inspect with `tail`) instead of blocking synchronously on `execute`.
 
 ## 3. Clone Reference Source Code with `git` Before Coding From Scratch
 
@@ -42,3 +52,8 @@ Follow these three rules throughout every research run.
   ```
 - **Verify key details from code**: Inspect the cloned repo for exact architectural details, time-embedding scales, loss weighting, EMA decay, and optimizer settings before adapting or writing your lightweight benchmark.
 - **Fallback**: If the repository is unreachable or mismatched (e.g., ImageNet-256 only when you need CIFAR-10), document why and keep your adapted code inside the workspace, referencing the exact design choices from the paper/repo.
+
+## 4. Literature-Driven Hypotheses & Post-Refutation Review
+
+- **Ground initial hypotheses in papers**: Before writing training code, read the key reference papers and record concrete mechanisms/hypotheses in `record_note` rather than guessing from memory.
+- **Mandatory literature pause after refutation**: Whenever a core hypothesis is refuted (`outcome="refuted"`) or two consecutive experiments fail to improve over the baseline, **do NOT immediately keep tweaking hyperparameters or adding ad-hoc patches**. Pause coding and use `find_papers` / `read_paper` to investigate *why* the failure occurs in the literature (e.g., failure modes, alternative formulations, or prior ablations) and formulate a literature-grounded next hypothesis.

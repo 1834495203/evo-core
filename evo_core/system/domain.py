@@ -51,7 +51,7 @@ class Study:
     next_action: str = "Review literature and choose a focused question."
     acceptance: str = "pending"
     scientific_outcome: str = "unassessed"
-    max_experiments: int | None = 12
+    max_experiments: int | None = None
 
 
 @dataclass(frozen=True)

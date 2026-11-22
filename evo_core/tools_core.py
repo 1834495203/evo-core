@@ -52,15 +52,25 @@ def build_core_tools(state: RunState, ctx: HookContext) -> list[ToolDef]:
     sandbox = ctx.sandbox
     bg = ctx.bg_manager
 
-    def ls(path: str = ".") -> str:
-        target = sandbox.resolve_path(path)
-        if not target.exists():
+    def ls(path: str = ".", target: str = "local") -> str:
+        from .application.targets import get_ssh_manager, resolve_target
+
+        target_name, tcfg = resolve_target(ctx, target)
+        if tcfg.kind == "ssh":
+            mgr = get_ssh_manager(ctx)
+            if mgr is None:
+                return f"[Error] SSH target '{target_name}' could not be initialized."
+            return mgr.list_dir(target_name, path)
+        if target_name != "local" or tcfg.kind != "local":
+            return f"[Error] Unsupported target kind '{tcfg.kind}' for target '{target_name}'."
+        resolved = sandbox.resolve_path(path)
+        if not resolved.exists():
             return f"Error: path does not exist: {path}"
-        if target.is_file():
-            return f"{sandbox.rel_path(target)} ({target.stat().st_size} bytes)"
-        entries = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+        if resolved.is_file():
+            return f"{sandbox.rel_path(resolved)} ({resolved.stat().st_size} bytes)"
+        entries = sorted(resolved.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
         if not entries:
-            return f"(empty directory: {sandbox.rel_path(target)})"
+            return f"(empty directory: {sandbox.rel_path(resolved)})"
         lines: list[str] = []
         for entry in entries[:200]:
             if entry.name in {"__pycache__", ".git"}:
@@ -73,16 +83,26 @@ def build_core_tools(state: RunState, ctx: HookContext) -> list[ToolDef]:
             lines.append(f"... ({len(entries) - 200} more entries)")
         return "\n".join(lines)
 
-    def read_file(file_path: str, offset: int = 0, limit: int = 250) -> str:
-        target = sandbox.resolve_path(file_path)
-        if not target.is_file():
+    def read_file(file_path: str, offset: int = 0, limit: int = 250, target: str = "local") -> str:
+        from .application.targets import get_ssh_manager, resolve_target
+
+        target_name, tcfg = resolve_target(ctx, target)
+        if tcfg.kind == "ssh":
+            mgr = get_ssh_manager(ctx)
+            if mgr is None:
+                return f"[Error] SSH target '{target_name}' could not be initialized."
+            return mgr.read_text_lines(target_name, file_path, offset=offset, limit=limit)
+        if target_name != "local" or tcfg.kind != "local":
+            return f"[Error] Unsupported target kind '{tcfg.kind}' for target '{target_name}'."
+        resolved = sandbox.resolve_path(file_path)
+        if not resolved.is_file():
             norm = file_path.strip().lstrip("/").replace("\\", "/")
             m = re.match(r"^(results/exp_[a-f0-9]+)/outputs/(.+)$", norm)
             if m:
                 alt = sandbox.resolve_path(f"{m.group(1)}/{m.group(2)}")
                 if alt.is_file():
-                    target = alt
-            if not target.is_file():
+                    resolved = alt
+            if not resolved.is_file():
                 hint = ""
                 if norm.startswith("outputs/"):
                     rest = norm.removeprefix("outputs/")
@@ -96,7 +116,7 @@ def build_core_tools(state: RunState, ctx: HookContext) -> list[ToolDef]:
                         if matches:
                             hint = f" (Hint: synchronized experiment outputs live at '{matches[-1]}' without the 'outputs/' prefix.)"
                 return f"Error: file not found: {file_path}{hint}"
-        raw = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        raw = resolved.read_text(encoding="utf-8", errors="replace").splitlines()
         total = len(raw)
         start = max(0, int(offset))
         count = max(1, min(600, int(limit)))
@@ -104,7 +124,7 @@ def build_core_tools(state: RunState, ctx: HookContext) -> list[ToolDef]:
         body = "\n".join(f"{start + i + 1}: {line}" for i, line in enumerate(sliced))
         if len(body) > 28_000:
             body = body[:28_000] + "\n... (output truncated by byte cap)"
-        header = f"[{sandbox.rel_path(target)}: lines {start + 1}-{start + len(sliced)} of {total}]"
+        header = f"[{sandbox.rel_path(resolved)}: lines {start + 1}-{start + len(sliced)} of {total}]"
         return f"{header}\n{body}"
 
     def write_file(file_path: str, content: str) -> str:
@@ -238,24 +258,26 @@ def build_core_tools(state: RunState, ctx: HookContext) -> list[ToolDef]:
     tools = [
         ToolDef(
             name="ls",
-            description="List files and subdirectories inside the workspace.",
+            description="List files and subdirectories inside the local workspace (target='local') or a remote target workspace.",
             parameters={
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Relative directory path (default '.')."},
+                    "target": {"type": "string", "description": "Optional target name: 'local' (default) or an SSH target name (e.g. 'gpu1')."},
                 },
             },
             handler=ls,
         ),
         ToolDef(
             name="read_file",
-            description="Read a text file in the workspace with line numbers and optional pagination.",
+            description="Read a text file in the local workspace (target='local') or a remote target workspace with line numbers and optional pagination.",
             parameters={
                 "type": "object",
                 "properties": {
                     "file_path": {"type": "string", "description": "Workspace-relative file path."},
                     "offset": {"type": "integer", "description": "0-based start line (default 0)."},
                     "limit": {"type": "integer", "description": "Max lines to read (default 250)."},
+                    "target": {"type": "string", "description": "Optional target name: 'local' (default) or an SSH target name (e.g. 'gpu1')."},
                 },
                 "required": ["file_path"],
             },

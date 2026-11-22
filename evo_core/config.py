@@ -66,7 +66,7 @@ class LiteraturePluginConfig:
 @dataclass
 class HarnessPluginConfig:
     enabled: bool = True
-    max_experiments: int | None = 16
+    max_experiments: int | None = None
     max_parallel_workers: int = 2
     experiments_between_reviews: int = 3
     executor: str = "local"  # local | docker | ssh

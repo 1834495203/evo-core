@@ -56,7 +56,7 @@ plugins:
 
   harness:
     enabled: true
-    max_experiments: 24
+    max_experiments: null
     max_parallel_workers: 2
     executor: local
     max_archive_bytes: 40000000

@@ -48,7 +48,11 @@ class SkillsPlugin(BasePlugin):
         skills = _discover_skills(ctx.config.plugins.skills.dirs)
         if not skills:
             return None
-        lines = ["# Available Skills", "Call `read_skill(name)` when a skill applies:"]
+        lines = [
+            "# Available Skills",
+            "Skills are host-managed instructions (NOT files in your local/remote workspace). "
+            "Never search for them with `find`, `ls`, or `read_file`; call `read_skill(name)` directly when a skill applies:",
+        ]
         for name, (desc, _) in skills.items():
             lines.append(f"- `{name}`: {desc}")
         return "\n".join(lines)

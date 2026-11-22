@@ -994,11 +994,27 @@ class ResearchHarnessPlugin(BasePlugin):
                         and j["manifest"][rel] != new_hash
                     ]
                     if stale_jobs:
-                        state.add_notice(
-                            f"[Evidence Integrity Notice] Modified '{rel}', which was frozen in completed "
-                            f"experiment(s) {stale_jobs}. Re-run and verify updated experiments, or use "
-                            "annotate_experiment / record_research_note to document how prior runs relate to the edit."
+                        lineage = state.metadata.setdefault("file_lineage", [])
+                        lineage.append(
+                            {
+                                "file": rel,
+                                "sha256": new_hash,
+                                "stale_jobs": stale_jobs,
+                                "call": state.model_calls,
+                            }
                         )
+                        del lineage[:-200]
+                        try:
+                            with system.store.connection(write=True) as db:
+                                system.store.event(
+                                    db,
+                                    study_id,
+                                    "workspace.file_modified",
+                                    {"file": rel, "sha256": new_hash, "stale_jobs": stale_jobs},
+                                    "harness",
+                                )
+                        except Exception:
+                            pass
 
         self._write_live_snapshot(state, ctx)
 

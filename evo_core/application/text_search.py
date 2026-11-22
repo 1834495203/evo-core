@@ -23,10 +23,25 @@ def _matches(text, pattern, reference):
         offset += len(line)
 
 
-def search_text(ctx, query, path=".", reference="", limit=12, case_sensitive=False):
+def search_text(ctx, query, path=".", reference="", limit=12, case_sensitive=False, target="local"):
     if not query.strip() or len(query) > 180 or "\n" in query or "\r" in query:
         raise ValueError("Supply a nonempty literal search term of at most 180 characters on one line")
     limit = max(1, min(25, limit))
+    if not reference:
+        from .targets import get_ssh_manager, resolve_target
+
+        target_name, tcfg = resolve_target(ctx, target)
+        if tcfg.kind == "ssh":
+            mgr = get_ssh_manager(ctx)
+            if mgr is None:
+                raise RuntimeError(f"SSH target '{target_name}' could not be initialized.")
+            return mgr.search_text(
+                target_name,
+                query,
+                path=path,
+                limit=limit,
+                case_sensitive=case_sensitive,
+            )
     pattern = re.compile(re.escape(query), 0 if case_sensitive else re.IGNORECASE)
 
     def sources():

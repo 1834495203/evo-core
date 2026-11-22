@@ -795,6 +795,133 @@ class SSHRemoteTarget:
             output = output[:11500] + "\n...[truncated]...\n" + output[-11500:]
         return rc, output
 
+    def _resolve_scratch_rel(self, rel_path: str) -> str:
+        import posixpath
+
+        raw = str(rel_path or ".").strip().replace("\\", "/")
+        if raw.startswith("/") or raw == "~" or raw.startswith("~/"):
+            raise ValueError(f"Remote path must be relative to workspace: {rel_path}")
+        norm = posixpath.normpath(raw)
+        if norm == ".." or norm.startswith("../"):
+            raise ValueError(f"Path escapes remote workspace: {rel_path}")
+        return "." if norm in {"", "."} else norm
+
+    def list_dir(self, path: str = ".") -> str:
+        rel = self._resolve_scratch_rel(path)
+        tr = self._get_transport()
+        scratch = _rjoin(self._remote_root(), "scratch")
+        tr.mkdir_p(scratch)
+        target = scratch if rel == "." else _rjoin(scratch, rel)
+        if not tr.exists(target):
+            return f"Error: path does not exist: {path}"
+        if not tr.is_dir(target):
+            sz = tr.stat_size(target)
+            return f"{rel} ({sz if sz is not None else 0} bytes)"
+        items = tr.list_files(target)
+        dirs: set[str] = set()
+        files: dict[str, int] = {}
+        for item_rel, sz in items:
+            norm = item_rel.replace("\\", "/").strip("/")
+            if not norm:
+                continue
+            head = norm.split("/", 1)[0]
+            if head in {"__pycache__", ".git"}:
+                continue
+            if "/" in norm:
+                dirs.add(head)
+            else:
+                files[head] = sz
+        entries = [(d, True, 0) for d in sorted(dirs, key=str.lower)] + [
+            (f, False, files[f]) for f in sorted(files, key=str.lower)
+        ]
+        if not entries:
+            return f"(empty directory: {rel})"
+        lines = [f"{name}/" if is_dir else f"{name}  ({sz} bytes)" for name, is_dir, sz in entries[:200]]
+        if len(entries) > 200:
+            lines.append(f"... ({len(entries) - 200} more entries)")
+        return "\n".join(lines)
+
+    def read_text_lines(self, file_path: str, offset: int = 0, limit: int = 250) -> str:
+        rel = self._resolve_scratch_rel(file_path)
+        tr = self._get_transport()
+        scratch = _rjoin(self._remote_root(), "scratch")
+        tr.mkdir_p(scratch)
+        target = scratch if rel == "." else _rjoin(scratch, rel)
+        if not tr.exists(target) or tr.is_dir(target):
+            return f"Error: file not found on remote target: {file_path}"
+        data = tr.get_bytes(target)
+        raw = data.decode("utf-8", errors="replace").splitlines()
+        total = len(raw)
+        start = max(0, int(offset))
+        count = max(1, min(600, int(limit)))
+        sliced = raw[start : start + count]
+        body = "\n".join(f"{start + i + 1}: {line}" for i, line in enumerate(sliced))
+        if len(body) > 28_000:
+            body = body[:28_000] + "\n... (output truncated by byte cap)"
+        return f"[{rel}: lines {start + 1}-{start + len(sliced)} of {total}]\n{body}"
+
+    def search_text(
+        self,
+        query: str,
+        path: str = ".",
+        limit: int = 12,
+        case_sensitive: bool = False,
+    ) -> dict[str, Any]:
+        rel = self._resolve_scratch_rel(path)
+        tr = self._get_transport()
+        scratch = _rjoin(self._remote_root(), "scratch")
+        tr.mkdir_p(scratch)
+        py = self.config.remote_python or "python3"
+        script = (
+            "import json, os, re, sys\n"
+            "query, root_arg, limit_s, cs_s = sys.argv[1:5]\n"
+            "limit = max(1, min(25, int(limit_s)))\n"
+            "pat = re.compile(re.escape(query), 0 if cs_s == '1' else re.IGNORECASE)\n"
+            "skip = {'.git', '.research_modules', '.runtime', '.evo_run', '__pycache__', '.venv', 'venv', 'node_modules'}\n"
+            "if not os.path.exists(root_arg): print(json.dumps({'error': f'Path not found: {root_arg}'})); sys.exit(0)\n"
+            "paths = [root_arg] if os.path.isfile(root_arg) else []\n"
+            "if os.path.isdir(root_arg):\n"
+            "    for r, dirs, names in os.walk(root_arg, followlinks=False):\n"
+            "        dirs[:] = sorted(d for d in dirs if d not in skip and not d.startswith('.'))\n"
+            "        for n in sorted(names): paths.append(os.path.join(r, n))\n"
+            "results, scanned, scanned_bytes = [], 0, 0\n"
+            "for p in paths:\n"
+            "    if scanned >= 500 or scanned_bytes >= 40_000_000:\n"
+            "        print(json.dumps({'matches': results, 'truncated': True, 'scan_limit_reached': True, 'files_scanned': scanned})); sys.exit(0)\n"
+            "    try:\n"
+            "        sz = os.path.getsize(p)\n"
+            "        if sz > (40_000_000 if os.path.isfile(root_arg) else 2_000_000): continue\n"
+            "        raw = open(p, 'rb').read()\n"
+            "    except OSError: continue\n"
+            "    scanned += 1; scanned_bytes += len(raw)\n"
+            "    if b'\\x00' in raw: continue\n"
+            "    text = raw.decode('utf-8', errors='replace')\n"
+            "    relp = os.path.relpath(p, '.').replace('\\\\', '/')\n"
+            "    off = 0\n"
+            "    for ln, line in enumerate(text.splitlines(True), 1):\n"
+            "        for m in pat.finditer(line):\n"
+            "            s = max(0, m.start() - 80); e = min(len(line), m.end() + 90)\n"
+            "            results.append({'reference': relp, 'line': ln, 'column': m.start() + 1, 'match_offset': off + m.start(), 'read_offset': off + s, 'preview': line[s:e].rstrip()})\n"
+            "            if len(results) == limit:\n"
+            "                print(json.dumps({'matches': results, 'truncated': True, 'files_scanned': scanned})); sys.exit(0)\n"
+            "        off += len(line)\n"
+            "print(json.dumps({'matches': results, 'truncated': False, 'files_scanned': scanned}))\n"
+        )
+        helper_name = ".evo_search_helper.py"
+        tr.put_bytes(_rjoin(scratch, helper_name), script.encode("utf-8"))
+        rc, out, err = tr.exec_command(
+            shlex.join([py, "-B", helper_name, query, rel, str(int(limit)), "1" if case_sensitive else "0"]),
+            cwd=scratch,
+            timeout=45,
+            env=self._base_env(),
+        )
+        if rc != 0:
+            raise RuntimeError(f"Remote search_text failed: {(err or out).strip()}")
+        parsed = json.loads(out.strip() or "{}")
+        if "error" in parsed:
+            raise FileNotFoundError(parsed["error"])
+        return parsed
+
     def probe_remote_dataset(self, remote_path: str) -> dict[str, Any]:
         tr = self._get_transport()
         resolved = tr.resolve_path(remote_path)
@@ -1593,6 +1720,24 @@ class SSHRemoteManager:
 
     def execute(self, target_name: str, command: str, *, timeout: int | None = None) -> tuple[int, str]:
         return self.get_target(target_name).execute(command)
+
+    def list_dir(self, target_name: str, path: str = ".") -> str:
+        return self.get_target(target_name).list_dir(path)
+
+    def read_text_lines(self, target_name: str, file_path: str, offset: int = 0, limit: int = 250) -> str:
+        return self.get_target(target_name).read_text_lines(file_path, offset=offset, limit=limit)
+
+    def search_text(
+        self,
+        target_name: str,
+        query: str,
+        path: str = ".",
+        limit: int = 12,
+        case_sensitive: bool = False,
+    ) -> dict[str, Any]:
+        return self.get_target(target_name).search_text(
+            query, path=path, limit=limit, case_sensitive=case_sensitive
+        )
 
     def run_diagnostic(self, target_name: str, **kwargs) -> dict[str, Any]:
         return self.get_target(target_name).run_diagnostic(**kwargs)

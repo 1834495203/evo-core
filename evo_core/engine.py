@@ -759,10 +759,28 @@ class ResearchKernel:
                 break
 
         except Exception as exc:
-            state.status = "failed"
             error_msg = redact_secret(f"{type(exc).__name__}: {exc}", self._secrets())
-            self._save_state(state)
-            self._emit("run_error", error=error_msg)
+            is_transient = any(
+                tok in error_msg
+                for tok in (
+                    "APIConnectionError",
+                    "APITimeoutError",
+                    "RateLimitError",
+                    "TransportError",
+                    "Connection error",
+                    "SSHException",
+                    "Server connection dropped",
+                )
+            )
+            if is_transient:
+                state.status = "paused"
+                state.metadata["pause_reason"] = error_msg
+                self._save_state(state)
+                self._emit("run_paused", reason=error_msg)
+            else:
+                state.status = "failed"
+                self._save_state(state)
+                self._emit("run_error", error=error_msg)
         finally:
             if state.status in {"stopped", "failed"}:
                 self.host.cancellation.request()

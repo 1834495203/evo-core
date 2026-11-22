@@ -1061,6 +1061,7 @@ def test_ssh_target_close_cancels_active_remote_diagnostic(tmp_path):
 
 def test_pgid_wrapper_and_legacy_module_routes_ssh_targets(tmp_path):
     import ast
+    from evo_core.application.targets import close_ssh_manager
     from evo_core.config import CoreConfig, TargetConfig
     from evo_core.modules.ssh_remote import _PGID_EXEC_WRAPPER
 
@@ -1279,3 +1280,75 @@ def test_ssh_reconnect_remote_env_cross_error_and_partial_outputs(tmp_path):
             assert "EVO_SCRATCH_DIR" in msg
         finally:
             close_ssh_manager(ctx)
+
+
+def test_remote_file_tools_unbounded_budget_and_transient_pause(tmp_path):
+    from evo_core.application.targets import close_ssh_manager
+    from evo_core.config import CoreConfig
+    from evo_core.protocol import RunState
+    from evo_core.system.domain import Study
+    from evo_core.tools_core import build_core_tools
+
+    # 1. Unlimited experiment budget by default
+    assert CoreConfig().plugins.harness.max_experiments is None
+    assert Study("s1", "task", "dir").max_experiments is None
+
+    # 2. Remote ls / read_file / search_text via target='gpu1' without new tools
+    remote_root = (tmp_path / "remote_tools").resolve()
+    scratch = remote_root / "scratch"
+    (scratch / "code" / "MP1").mkdir(parents=True)
+    (scratch / "code" / "MP1" / "policy.py").write_text(
+        "class MeanPolicy:\n    def loss(self):\n        return 'dispersive'\n",
+        encoding="utf-8",
+    )
+
+    def _factory(name, tcfg, password):
+        return FakeSSHTransport(remote_root)
+
+    cfg = _base_config(
+        tmp_path,
+        run="meta_tools",
+        overrides={
+            "researcher_tools": "single",
+            "default_target": "gpu1",
+            "targets": {
+                "gpu1": {
+                    "kind": "ssh",
+                    "host": "127.0.0.1",
+                    "user": "u",
+                    "remote_root": remote_root.as_posix(),
+                    "remote_python": sys.executable,
+                }
+            },
+        },
+    )
+    kernel = ResearchKernel(cfg, [ResearchHarnessPlugin()], llm_client=type("_M", (), {"api_key": "fake"})())
+    ctx = kernel._build_ctx()
+    ctx.state = RunState("r1", "Test remote tools")
+    with use_transport_factory(_factory):
+        try:
+            core_tools = {t.name: t for t in build_core_tools(ctx.state, ctx)}
+            assert "ls" in core_tools and "read_file" in core_tools
+            ls_out = core_tools["ls"].handler(path="code/MP1", target="gpu1")
+            assert "policy.py" in ls_out
+            read_out = core_tools["read_file"].handler(file_path="code/MP1/policy.py", target="gpu1")
+            assert "MeanPolicy" in read_out
+            from evo_core.application.text_search import search_text
+            srch = search_text(ctx, "dispersive", path="code/MP1", target="gpu1")
+            assert len(srch["matches"]) == 1
+            assert srch["matches"][0]["line"] == 3
+        finally:
+            close_ssh_manager(ctx)
+
+    # 3. Transient network error sets status='paused' (not 'failed')
+    class _NetDropModel:
+        api_key = "fake"
+
+        def complete(self, messages, tools=None):
+            raise RuntimeError("LLM request failed (APIConnectionError): Connection error.")
+
+    cfg_net = _base_config(tmp_path, run="meta_net")
+    k_net = ResearchKernel(cfg_net, llm_client=_NetDropModel())
+    st_net = k_net.run("Test transient pause")
+    assert st_net.status == "paused"
+    assert "APIConnectionError" in (st_net.error or "")
