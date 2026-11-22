@@ -67,7 +67,7 @@ class EngineeringRuns:
                 return records
             time.sleep(0.05)
 
-    def run(self, purpose, entrypoint="", files=None, args=None, kind="debug", wait=True, code="", target=None):
+    def run(self, purpose, entrypoint="", files=None, args=None, kind="debug", wait=True, code="", target=None, env_name=""):
         if not purpose.strip():
             raise ValueError("A diagnostic needs a purpose")
         if kind not in {"environment", "setup", "test", "debug", "analysis"}:
@@ -113,10 +113,37 @@ class EngineeringRuns:
             inline_target = workspace / relative_path(entrypoint)
             inline_target.parent.mkdir(parents=True, exist_ok=True)
             inline_target.write_text(inline_code, encoding="utf-8")
-        py_exe = tcfg.remote_python if tcfg.kind == "ssh" and tcfg.remote_python else self.python
+        from ..system.storage.environments import (
+            apply_env_vars,
+            resolve_env_paths,
+            wrap_argv_activate,
+        )
+
+        rs = getattr(self.ctx, "research_system", None)
+        env_store = getattr(rs, "environments", None) if rs is not None else None
+        raw_env_name = str(env_name or "").strip()
+        if env_store is not None:
+            env_spec = env_store.resolve(env_name, target=resolved_target)
+        elif raw_env_name and raw_env_name.lower() not in {"none", "system", "default_system"}:
+            raise ValueError(f"Unknown environment: {env_name!r}. Environment registry is unavailable.")
+        else:
+            env_spec = None
+
+        ws_dir = str(getattr(self.ctx, "workspace", None) or getattr(self, "workspace", None) or ".")
+        resolved_local = (
+            resolve_env_paths(env_spec, ws_dir, posix=False)
+            if env_spec is not None and tcfg.kind == "local"
+            else None
+        )
+        local_py = str((resolved_local or {}).get("python") or "").strip()
+        py_exe = tcfg.remote_python if tcfg.kind == "ssh" and tcfg.remote_python else (local_py or self.python)
         command = [py_exe, entrypoint, *(args or [])]
+        local_act = str((resolved_local or {}).get("activate_script") or "").strip()
+        if tcfg.kind == "local" and local_act:
+            command = wrap_argv_activate(command, local_act)
+        effective_env_name = str((env_spec or {}).get("name") or "")
         record = {"id": run_id, "kind": kind, "purpose": purpose, "status": "running",
-                  "target": resolved_target, "command": command, "manifest": manifest,
+                  "target": resolved_target, "env_name": effective_env_name, "command": command, "manifest": manifest,
                   "study_id": self.ctx.study_id, "started_at": now()}
         self.save(root, record)
         self.ctx.emit_event("diagnostic_started", diagnostic_id=run_id, diagnostic_kind=kind, target=resolved_target)
@@ -138,7 +165,7 @@ class EngineeringRuns:
                             rel_p: base64.b64encode(self.artifacts.read(bhash)).decode("ascii")
                             for rel_p, bhash in manifest.items()
                         }
-                        res = service.run(
+                        diag_kwargs = dict(
                             run_id=run_id,
                             kind=kind,
                             purpose=purpose,
@@ -149,6 +176,9 @@ class EngineeringRuns:
                             args=list(args or ()),
                             target=resolved_target,
                         )
+                        if env_spec is not None:
+                            diag_kwargs["environment"] = env_spec
+                        res = service.run(**diag_kwargs)
                     else:
                         mgr = get_ssh_manager(self.ctx)
                         if mgr is None:
@@ -161,6 +191,7 @@ class EngineeringRuns:
                             entrypoint=entrypoint,
                             inline_code=inline_code,
                             args=list(args or ()),
+                            environment=env_spec,
                         )
                     stdout_text = str(res.get("stdout", ""))
                     stderr_text = str(res.get("stderr", ""))
@@ -191,6 +222,7 @@ class EngineeringRuns:
                     "purpose": purpose,
                     "status": "running",
                     "target": resolved_target,
+                    "env_name": effective_env_name,
                     "study_id": self.ctx.study_id,
                     "reference": f"diagnostic:{run_id}",
                     "note": f"Running in background; query live status with read_evidence(reference='diagnostic:{run_id}') or wait with wait_for_evidence(experiments=['diagnostic:{run_id}'], wait_seconds=120).",
@@ -205,6 +237,8 @@ class EngineeringRuns:
                "PYTHONUTF8": "1", "MPLBACKEND": "Agg"}
         for key in ("OPENAI_API_KEY", "CUSTOM_OPENAI_API_KEY", "DEEPSEEK_API_KEY"):
             env.pop(key, None)
+        if resolved_local is not None:
+            env = apply_env_vars(env, resolved_local)
         popen_kwargs = {
             "cwd": workspace,
             "env": env,

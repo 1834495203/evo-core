@@ -234,6 +234,7 @@ class ResearchHarnessPlugin(BasePlugin):
         if isinstance(job, dict):
             res = job.get("result") or {}
             spec = job.get("spec") or {}
+            spec_get = (lambda k, d="": spec.get(k, d)) if isinstance(spec, dict) else (lambda k, d="": getattr(spec, k, d))
             status = job["status"]
             checks = job.get("checks", [])
             compact_checks = [
@@ -288,6 +289,8 @@ class ResearchHarnessPlugin(BasePlugin):
                 "results_dir": results_rel,
                 "metrics": res_get("metrics", {}),
             }
+        if spec_get("env_name", ""):
+            summary["env_name"] = spec_get("env_name", "")
         summary["display_name"] = summary["name"] or summary["purpose"] or summary["job_id"]
         if status == "succeeded" and not checks:
             summary["verification_hint"] = (
@@ -405,6 +408,7 @@ class ResearchHarnessPlugin(BasePlugin):
             name: str | None = None,
             target: str | None = None,
             command: list[str] | None = None,
+            env_name: str | None = None,
         ) -> str:
             from ..application.execution import ResearchExecution
             spec, job = ResearchExecution(ctx).submit(
@@ -428,6 +432,7 @@ class ResearchHarnessPlugin(BasePlugin):
                 name=name,
                 target=target,
                 command=command,
+                env_name=env_name,
             )
             system, study_id = _require_system()
             if isinstance(ctx.state, RunState):
@@ -707,6 +712,62 @@ class ResearchHarnessPlugin(BasePlugin):
                 items.append(item)
             return json.dumps(items, ensure_ascii=False, indent=2)
 
+        def register_environment(
+            name: str,
+            python: str = "",
+            env: dict[str, str] | None = None,
+            path_prepend: list[str] | None = None,
+            activate_script: str = "",
+            description: str = "",
+            target: str | None = None,
+            is_default: bool = False,
+        ) -> str:
+            from ..application.targets import get_ssh_manager, resolve_target
+            from ..system.storage.environments import resolve_env_paths
+
+            system, _ = _require_system()
+            if system.environments is None:
+                raise RuntimeError("EnvironmentStore is not initialized")
+            target_name, tcfg = resolve_target(ctx, target)
+            raw_spec = {
+                "python": python,
+                "path_prepend": list(path_prepend or ()),
+                "activate_script": activate_script,
+            }
+            if tcfg.kind == "ssh":
+                ssh_mgr = get_ssh_manager(ctx)
+                if ssh_mgr is None:
+                    raise ValueError(f"SSH target '{target_name}' could not be initialized")
+                resolved = ssh_mgr.resolve_env_paths(target_name, raw_spec)
+                if resolved["python"] and not ssh_mgr.check_remote_file(target_name, resolved["python"]):
+                    raise ValueError(f"Remote Python executable not found on '{target_name}': {resolved['python']}")
+                if resolved["activate_script"] and not ssh_mgr.check_remote_file(target_name, resolved["activate_script"]):
+                    raise ValueError(f"Remote activate script not found on '{target_name}': {resolved['activate_script']}")
+            else:
+                resolved = resolve_env_paths(raw_spec, str(ctx.workspace), posix=(os.name != "nt"))
+                if resolved["python"] and not Path(resolved["python"]).is_file():
+                    raise ValueError(f"Python executable not found: {resolved['python']}")
+                if resolved["activate_script"] and not Path(resolved["activate_script"]).is_file():
+                    raise ValueError(f"Activate script not found: {resolved['activate_script']}")
+
+            rec = system.environments.register(
+                name,
+                target=target_name,
+                python=resolved["python"],
+                env=env,
+                path_prepend=resolved["path_prepend"],
+                activate_script=resolved["activate_script"],
+                description=description,
+                is_default=is_default,
+            )
+            return json.dumps(rec, ensure_ascii=False, indent=2)
+
+        def list_environments(target: str | None = None) -> str:
+            system, _ = _require_system()
+            if system.environments is None:
+                return "[]"
+            return json.dumps(system.environments.list(target=target), ensure_ascii=False, indent=2)
+
         def get_research_status() -> str:
             system, study_id = _require_system()
             progress = system.queries.progress(study_id)
@@ -787,6 +848,7 @@ class ResearchHarnessPlugin(BasePlugin):
                         "datasets": {"type": "array", "items": {"type": "string"}, "description": "Registered dataset names/IDs or workspace data file/dir paths to mount with SHA-256 verification without hitting the 40 MB code snapshot cap."},
                         "target": {"type": "string", "description": "Optional execution target name (default: configured default_target, e.g. 'local' or an SSH target name)."},
                         "command": {"type": "array", "items": {"type": "string"}, "description": "Optional explicit command argv (e.g. ['bash', 'run.sh'] or ['{python}', '-m', 'pkg']) for non-Python or custom launches."},
+                        "env_name": {"type": "string", "description": "Optional registered environment name (or 'none' to bypass default)."},
                     },
                     "required": ["purpose", "protocol", "data_version"],
                 },
@@ -857,6 +919,39 @@ class ResearchHarnessPlugin(BasePlugin):
                 description="List all registered checksummed dataset assets and their mount paths.",
                 parameters={"type": "object", "properties": {}},
                 handler=list_experiment_datasets,
+            ),
+            ToolDef(
+                name="register_environment",
+                description=(
+                    "Register a Python virtual environment or non-Python toolchain environment in the harness "
+                    "so execute, run_diagnostic, and run_experiment can select it via env_name (or use it as target default)."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "Short unique environment name (e.g. 'humanoid_venv', 'rust_chain')."},
+                        "python": {"type": "string", "description": "Optional Python executable path (relative to workspace/scratch or absolute). Leave empty for non-Python environments."},
+                        "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Optional environment variables (e.g. {'MUJOCO_GL': 'egl', 'LD_LIBRARY_PATH': '...'})."},
+                        "path_prepend": {"type": "array", "items": {"type": "string"}, "description": "Optional bin directories to prepend to PATH."},
+                        "activate_script": {"type": "string", "description": "Optional shell script to source before executing commands (e.g. '.evo_env.sh')."},
+                        "description": {"type": "string", "description": "Optional human-readable description of packages/toolchains in this environment."},
+                        "target": {"type": "string", "description": "Target name ('local' or an SSH target like 'gpu1'; defaults to configured default_target)."},
+                        "is_default": {"type": "boolean", "description": "Set true to make this the default environment for the target when env_name is omitted."},
+                    },
+                    "required": ["name"],
+                },
+                handler=register_environment,
+            ),
+            ToolDef(
+                name="list_environments",
+                description="List all registered Python and non-Python execution environments.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "target": {"type": "string", "description": "Optional target filter."},
+                    },
+                },
+                handler=list_environments,
             ),
             ToolDef(
                 name="get_research_status",

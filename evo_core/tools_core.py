@@ -187,33 +187,54 @@ def build_core_tools(state: RunState, ctx: HookContext) -> list[ToolDef]:
         purpose: str | None = None,
         experiment_ids: list[str] | None = None,
         target: str | None = None,
+        env_name: str | None = None,
     ) -> str:
         from .application.targets import get_ssh_manager, resolve_target
         from .sandbox import validate_command
+        from .system.storage.environments import apply_env_vars, resolve_env_paths
 
         err = validate_command(command, dangerous=sandbox.dangerous)
         if err:
             return err
         target_name, tcfg = resolve_target(ctx, target)
+        rs = getattr(ctx, "research_system", None)
+        env_store = getattr(rs, "environments", None) if rs is not None else None
+        raw_env_name = str(env_name or "").strip()
+        if env_store is not None:
+            try:
+                env_spec = env_store.resolve(env_name, target=target_name)
+            except ValueError as exc:
+                return f"[Error] {exc}"
+        elif raw_env_name and raw_env_name.lower() not in {"none", "system", "default_system"}:
+            return f"[Error] Unknown environment: {env_name!r}. Environment registry is unavailable."
+        else:
+            env_spec = None
+
         mod_reg = getattr(ctx, "module_registry", None)
         has_proc_mod = mod_reg is not None and mod_reg.has_capability("process.execute")
         provider_id = mod_reg.provider("process.execute") if has_proc_mod else ""
         if has_proc_mod and (target_name != "local" or not str(provider_id).endswith("ssh_remote")):
-            res = mod_reg.service("process.execute").execute(
-                command=command,
-                target=target_name,
-            )
+            exec_kwargs = {"command": command, "target": target_name}
+            if env_spec is not None:
+                exec_kwargs["environment"] = env_spec
+            res = mod_reg.service("process.execute").execute(**exec_kwargs)
             if isinstance(res, dict):
                 return str(res.get("output") or res.get("stdout") or "")
             return str(res)
         if target_name == "local" and tcfg.kind == "local":
-            _rc, output = sandbox.execute(command)
+            try:
+                resolved_local = resolve_env_paths(env_spec, str(sandbox.workspace), posix=False)
+            except ValueError as exc:
+                return f"[Error] {exc}"
+            extra_env = apply_env_vars(sandbox.env, resolved_local) if resolved_local is not None else None
+            act = str((resolved_local or {}).get("activate_script") or "")
+            _rc, output = sandbox.execute(command, extra_env=extra_env, activate_script=act)
             return output
         if tcfg.kind == "ssh":
             mgr = get_ssh_manager(ctx)
             if mgr is None:
                 return f"[Error] SSH target '{target_name}' could not be initialized."
-            _rc, output = mgr.execute(target_name, command)
+            _rc, output = mgr.execute(target_name, command, environment=env_spec)
             return output
         return f"[Error] Unsupported target kind '{tcfg.kind}' for target '{target_name}'."
 
@@ -325,6 +346,7 @@ def build_core_tools(state: RunState, ctx: HookContext) -> list[ToolDef]:
                     "purpose": {"type": "string", "enum": ["environment", "setup", "test", "debug", "analysis", "experiment"]},
                     "experiment_ids": {"type": "array", "items": {"type": "string"}, "description": "Completed ledger experiments used by analysis."},
                     "target": {"type": "string", "description": "Optional execution target name (default: configured default_target, e.g. 'local' or an SSH target name)."},
+                    "env_name": {"type": "string", "description": "Optional registered environment name (from register_environment). Uses target's default registered environment when omitted; pass 'none' or 'system' to use the bare system environment."},
                 },
                 "required": ["command"],
             },

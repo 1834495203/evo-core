@@ -19,6 +19,7 @@ from .runtime.context import ResearchContextBuilder
 from .runtime.coordinator import AgentCoordinator
 from .storage.artifacts import ArtifactStore
 from .storage.datasets import DatasetStore
+from .storage.environments import EnvironmentStore
 from .storage.sqlite import SqliteResearchStore
 
 
@@ -38,6 +39,7 @@ class ResearchSystem:
     reports: ProgressReportWriter
     tracker: ExperimentTracker
     modules: object = None
+    environments: EnvironmentStore | None = None
 
     def worker(self, worker_id: str, *, python_executable: str | None = None) -> LocalPythonWorker:
         if self.modules is not None and self.modules.has_capability("experiment.execution"):
@@ -110,6 +112,7 @@ def build_system(
     store = SqliteResearchStore(root / "research.sqlite3")
     artifacts = ArtifactStore(root / "artifacts")
     datasets = DatasetStore(root / "datasets")
+    environments = EnvironmentStore(root / "environments")
     notebook = ResearchNotebook(store, artifacts)
     controller = ResearchController(store, notebook)
     harness = LocalExperimentHarness(store, artifacts)
@@ -135,6 +138,7 @@ def build_system(
         coordinator,
         ProgressReportWriter(queries),
         tracker,
+        environments=environments,
     )
     from ..modules.registry import build_modules
     modules = build_modules(module_root or root / "modules", system, module_specs, host=host)

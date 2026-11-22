@@ -14,7 +14,8 @@ Follow these three rules throughout every research run.
   ```bash
   /root/miniconda3/bin/python -m venv --system-site-packages .venv
   ```
-  Install new dependencies into `./.venv/bin/python -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple ...` (with `PIP_CACHE_DIR="$PWD/.cache/pip"`), and pass `command: ["./.venv/bin/python", ...]` (or add `.venv` `site-packages` to `sys.path`) when running experiments/diagnostics.
+  Install new dependencies into `./.venv/bin/python -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple ...` (with `PIP_CACHE_DIR="$PWD/.cache/pip"`).
+- **Register created environments in the harness**: Immediately after setting up a workspace `.venv`, conda/mamba env, or non-Python toolchain (C++/Rust/Julia/CUDA/etc.), register it with `register_environment(name=..., python=".venv/bin/python", env={...}, path_prepend=[...], activate_script=..., target=..., is_default=True)`. Once registered as default for a target, `execute`, `run_diagnostic`, and `run_experiment` automatically use it (along with workspace cache env vars if included in `env`); pass `env_name=...` to select another registered environment or `env_name="none"` to use the bare system environment.
 - **Redirect implicit caches**: Before running Python, pip, or training/eval commands on local or remote targets, explicitly bind cache/temp environment variables into the workspace:
   ```bash
   mkdir -p .cache/torch .cache/hf .cache/pip .tmp

@@ -148,6 +148,7 @@ class ResearcherTools:
         module=None,
         target=None,
         command=None,
+        env_name=None,
     ):
         if not purpose.strip() or not comparison.strip() or not metrics or any(not metric.strip() for metric in metrics):
             raise ValueError(
@@ -170,6 +171,7 @@ class ResearcherTools:
             "module": module,
             "target": target,
             "command": command,
+            "env_name": env_name,
         }
         result = self.call(
             "submit_experiment",
@@ -922,12 +924,12 @@ class ResearcherTools:
             self.engineering.run, ("diagnostic.run", "workspace.read"),
             {"purpose": string, "entrypoint": string, "code": string, "files": strings, "args": strings,
              "kind": {"enum": ["environment", "setup", "test", "debug", "analysis"]},
-             "wait": boolean, "target": string},
+             "wait": boolean, "target": string, "env_name": string},
             ("purpose",))
         if "submit_experiment" in self.registry and self.system.modules.has_capability("experiment.execution"):
             add("run_experiment", "Freeze and run a workspace experiment (Python or non-Python `command`) with no forced execution timeout. Include only its source dependencies "
                 "or directories/globs in `files`. Optionally attach a checker (`check_entrypoint`), `parent_id`, `metrics_path`, "
-                "`check_runner`, `module`, registered `datasets`, `input_jobs`, `target`, or `command`. "
+                "`check_runner`, `module`, registered `datasets`, `input_jobs`, `target`, `command`, or `env_name`. "
                 "Use wait=false and call read_evidence or wait_for_evidence to monitor running progress.",
                 self.run_experiment, ("experiment.submit",),
                 {"name": string, "purpose": string, "comparison": string, "metrics": strings,
@@ -936,7 +938,8 @@ class ResearcherTools:
                  "data_version": string, "datasets": strings, "input_jobs": strings,
                  "args": strings, "seed": integer, "wait": boolean,
                  "parent_id": string, "base_experiment": string,
-                 "metrics_path": string, "module": boolean, "target": string, "command": strings},
+                 "metrics_path": string, "module": boolean, "target": string, "command": strings,
+                 "env_name": string},
                 ("name", "purpose", "comparison", "metrics"))
             add("wait_for_evidence", "Wait for results of queued experiments or background diagnostics.",
                 self.wait_for_experiments, ("experiment.read",),
@@ -948,7 +951,7 @@ class ResearcherTools:
                  "runner": {"enum": ["auto", "pytest", "checks_json"]},
                  "files": strings, "args": strings},
                 ("job_id",))
-            for extra_name in ("register_experiment_dataset", "list_experiment_datasets"):
+            for extra_name in ("register_experiment_dataset", "list_experiment_datasets", "register_environment", "list_environments"):
                 if extra_name in self.registry:
                     tools.append(self.registry[extra_name])
         return tools

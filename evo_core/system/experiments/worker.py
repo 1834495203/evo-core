@@ -199,15 +199,20 @@ class LocalPythonWorker:
         self.artifacts.materialize(job.manifest, workspace)
         staged = self.stage_inputs(job, workspace)
         stdout_path, stderr_path = workspace / "stdout.log", workspace / "stderr.log"
+        from ..storage.environments import apply_env_vars, wrap_argv_activate
+
+        env_spec = job.spec.get("environment") or None
+        effective_py = str((env_spec or {}).get("python") or "").strip() or self.python_executable
         custom_cmd = tuple(job.spec.get("command") or ())
         if custom_cmd:
             command = [
-                self.python_executable if str(tok) == "{python}" else str(tok)
+                effective_py if str(tok) == "{python}" else str(tok)
                 for tok in custom_cmd
             ] + [str(a) for a in (job.spec.get("args") or ())]
         else:
             entry = ["-m", job.spec["entrypoint"][:-3].replace("/", ".")] if job.spec.get("module") else [job.spec["entrypoint"]]
-            command = [self.python_executable, *entry, *job.spec["args"]]
+            command = [effective_py, *entry, *job.spec["args"]]
+        command = wrap_argv_activate(command, str((env_spec or {}).get("activate_script") or ""))
         env = dict(
             os.environ,
             PYTHONDONTWRITEBYTECODE="1",
@@ -216,6 +221,7 @@ class LocalPythonWorker:
             MPLBACKEND="Agg",
             EVO_EXPERIMENT_SEED=str(job.spec["seed"]),
         )
+        env = apply_env_vars(env, env_spec)
         error, returncode = "", None
         with stdout_path.open("wb") as out, stderr_path.open("wb") as err:
             process = subprocess.run(command, cwd=workspace, stdout=out, stderr=err, env=env,
@@ -224,8 +230,9 @@ class LocalPythonWorker:
         artifacts = {"stdout.log": self.artifacts.put(stdout_path.read_bytes()),
                      "stderr.log": self.artifacts.put(stderr_path.read_bytes())}
         artifacts["execution.json"] = self.artifacts.put(encode({
-            "python": sys.version, "executable": self.python_executable, "command": command,
+            "python": sys.version, "executable": effective_py, "command": command,
             "target": job.spec.get("target") or "local",
+            "env_name": str((env_spec or {}).get("name") or job.spec.get("env_name") or ""),
             "cwd": str(workspace),
             "seed": job.spec["seed"], "protocol": job.spec["protocol"],
             "data_version": job.spec["data_version"], "manifest": job.manifest,
@@ -309,11 +316,15 @@ class LocalPythonWorker:
 
         checks_file = check_dir / "outputs" / "checks.json"
         checks_file.unlink(missing_ok=True)
+        from ..storage.environments import apply_env_vars, wrap_argv_activate
         from .validation import check_runner, run_pytest
+
+        env_spec = job.spec.get("environment") or None
+        effective_py = str((env_spec or {}).get("python") or "").strip() or self.python_executable
         selected_runner = check_runner(check_entrypoint, runner or (job.spec.get("check_runner", "auto")
                                       if check_entrypoint == job.spec.get("check_entrypoint") else "auto"))
         if selected_runner == "pytest":
-            receipt = run_pytest(self.python_executable, check_dir, targets=(check_entrypoint, *args), timeout=None)
+            receipt = run_pytest(effective_py, check_dir, targets=(check_entrypoint, *args), timeout=None, env_spec=env_spec)
             checks_file.parent.mkdir(parents=True, exist_ok=True)
             checks_file.write_text(encode({"checks": receipt["checks"]}), encoding="utf-8")
             return {**{k: v for k, v in receipt.items() if k not in {"stdout", "stderr"}},
@@ -324,7 +335,10 @@ class LocalPythonWorker:
                                   "checks.json": self.artifacts.put(checks_file.read_bytes()),
                                   **({"pytest.xml": self.artifacts.put((check_dir / "outputs/pytest.xml").read_bytes())}
                                      if (check_dir / "outputs/pytest.xml").is_file() else {})}}
-        cmd = [self.python_executable, check_entrypoint, *args]
+        cmd = wrap_argv_activate(
+            [effective_py, check_entrypoint, *args],
+            str((env_spec or {}).get("activate_script") or ""),
+        )
         env = dict(
             os.environ,
             PYTHONDONTWRITEBYTECODE="1",
@@ -332,6 +346,7 @@ class LocalPythonWorker:
             PYTHONUTF8="1",
             MPLBACKEND="Agg",
         )
+        env = apply_env_vars(env, env_spec)
         errors: list[str] = []
         returncode: int | None = None
         stdout = ""

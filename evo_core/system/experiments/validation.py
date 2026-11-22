@@ -3,7 +3,10 @@ from pathlib import Path
 import os
 import subprocess
 import sys
+from typing import Any
 import xml.etree.ElementTree as ET
+
+from ..storage.environments import apply_env_vars, wrap_argv_activate
 
 
 def check_runner(entrypoint: str, requested: str = "auto") -> str:
@@ -14,7 +17,14 @@ def check_runner(entrypoint: str, requested: str = "auto") -> str:
     return "pytest" if name.startswith("test_") or name.endswith("_test.py") else "checks_json"
 
 
-def run_pytest(python: str, workspace: Path, *, targets=(), timeout: int | None = None) -> dict:
+def run_pytest(
+    python: str,
+    workspace: Path,
+    *,
+    targets=(),
+    timeout: int | None = None,
+    env_spec: dict[str, Any] | None = None,
+) -> dict:
     workspace = workspace.resolve()
     outputs = workspace / "outputs"
     outputs.mkdir(parents=True, exist_ok=True)
@@ -26,6 +36,9 @@ def run_pytest(python: str, workspace: Path, *, targets=(), timeout: int | None 
                "--basetemp", str(workspace / ".pytest_tmp"), "--junitxml", str(report), *targets]
     env = dict(os.environ, TMP=str(temporary), TEMP=str(temporary), TMPDIR=str(temporary),
                PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8", PYTHONUTF8="1", MPLBACKEND="Agg")
+    if env_spec:
+        command = wrap_argv_activate(command, str(env_spec.get("activate_script") or ""))
+        env = apply_env_vars(env, env_spec)
     errors, checks, skipped = [], [], 0
     stdout, stderr, returncode = "", "", None
     proc = subprocess.run(command, cwd=workspace, capture_output=True, text=True, encoding="utf-8", errors="replace",

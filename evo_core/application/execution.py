@@ -135,13 +135,14 @@ class ResearchExecution:
         name: str | None = None,
         target: str | None = None,
         command: list[str] | tuple[str, ...] | None = None,
+        env_name: str | None = None,
     ):
         ctx = self.ctx
         system, study_id = ctx.research_system, ctx.study_id
         if not system.modules.has_capability("experiment.execution"):
             raise ValueError("Experiment module is disabled")
 
-        resolved_target, _ = resolve_target(ctx, target)
+        resolved_target, tcfg = resolve_target(ctx, target)
         clean_cmd = tuple(str(c) for c in (command or ()) if str(c))
 
         resolved_input_jobs: list[str] = []
@@ -233,6 +234,12 @@ class ResearchExecution:
         eff_module = False if module is None else module
 
         study = system.store.get(study_id)
+        env_store = getattr(system, "environments", None)
+        env_spec = env_store.resolve(env_name, target=resolved_target) if env_store is not None else None
+        if env_spec is not None and tcfg.kind == "local":
+            from ..system.storage.environments import resolve_env_paths
+
+            env_spec = resolve_env_paths(env_spec, str(ctx.workspace), posix=False)
         spec = ExperimentSpec(
             purpose=purpose,
             source_dir=str(ctx.workspace),
@@ -253,6 +260,8 @@ class ResearchExecution:
             data_assets=tuple(merged_data_assets),
             target=resolved_target,
             command=clean_cmd,
+            env_name=(env_spec["name"] if env_spec else ""),
+            environment=(dict(env_spec) if env_spec else {}),
         )
         req_key = request_key.strip() or f"req_{uuid4().hex[:10]}"
         with authorization_scope(None, spec):

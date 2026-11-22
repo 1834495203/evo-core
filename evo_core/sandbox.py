@@ -255,12 +255,23 @@ class WorkspaceSandbox:
         *,
         stdout_target: Any,
         stderr_target: Any,
+        extra_env: dict[str, str] | None = None,
+        activate_script: str = "",
     ) -> tuple[subprocess.Popen[str], Path | None]:
         """Spawn *command* in workspace using Git Bash on Windows (via temp script) or /bin/sh."""
+        if activate_script:
+            from .system.storage.environments import wrap_shell_activate
+
+            command = wrap_shell_activate(command, activate_script)
+        run_env = self.env
+        if extra_env:
+            run_env = dict(self.env)
+            for k, v in extra_env.items():
+                run_env[str(k)] = str(v)
         script_path: Path | None = None
         kwargs: dict[str, Any] = {
             "cwd": str(self.workspace),
-            "env": self.env,
+            "env": run_env,
             "stdout": stdout_target,
             "stderr": stderr_target,
             "text": True,
@@ -287,7 +298,13 @@ class WorkspaceSandbox:
         proc = subprocess.Popen(["/bin/sh", "-c", command], **kwargs)
         return proc, None
 
-    def execute(self, command: str) -> tuple[int, str]:
+    def execute(
+        self,
+        command: str,
+        *,
+        extra_env: dict[str, str] | None = None,
+        activate_script: str = "",
+    ) -> tuple[int, str]:
         """Run *command* synchronously to completion with output capping/offload."""
         err = validate_command(command, dangerous=self.dangerous)
         if err:
@@ -297,6 +314,8 @@ class WorkspaceSandbox:
             command,
             stdout_target=subprocess.PIPE,
             stderr_target=subprocess.PIPE,
+            extra_env=extra_env,
+            activate_script=activate_script,
         )
         try:
             stdout, stderr = proc.communicate()

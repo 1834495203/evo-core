@@ -87,6 +87,8 @@ class ExperimentSpec:
     data_assets: tuple[dict[str, Any], ...] = ()
     target: str = ""
     command: tuple[str, ...] = ()
+    env_name: str = ""
+    environment: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

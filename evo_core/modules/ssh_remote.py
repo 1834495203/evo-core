@@ -92,7 +92,7 @@ def _is_transport_drop(exc: Exception) -> bool:
 
 
 _REMOTE_LAUNCHER_SCRIPT = r"""
-import json, os, signal, subprocess, sys, time
+import json, os, shlex, signal, subprocess, sys, time
 from pathlib import Path
 
 root = Path(__file__).resolve().parent
@@ -102,6 +102,26 @@ ws.mkdir(parents=True, exist_ok=True)
 env = dict(os.environ)
 for k, v in (spec.get("env") or {}).items():
     env[str(k)] = str(v)
+prepend = [str(p).strip() for p in (spec.get("path_prepend") or ()) if str(p).strip()]
+if prepend:
+    path_key = "PATH"
+    if os.name == "nt":
+        for k in env:
+            if k.upper() == "PATH":
+                path_key = k
+                break
+    existing = env.get(path_key, "")
+    existing_parts = [p for p in existing.split(os.pathsep) if p] if existing else []
+    merged_parts = []
+    for p in [*prepend, *existing_parts]:
+        if p not in merged_parts:
+            merged_parts.append(p)
+    env[path_key] = os.pathsep.join(merged_parts)
+
+cmd = [str(c) for c in (spec.get("command") or ())]
+act = str(spec.get("activate_script") or "").strip()
+if act and os.name != "nt" and cmd:
+    cmd = ["bash", "-c", f". {shlex.quote(act)} && exec {shlex.join(cmd)}"]
 
 kwargs = {
     "cwd": str(ws),
@@ -121,7 +141,7 @@ cancelled = False
 err_msg = ""
 proc = None
 try:
-    proc = subprocess.Popen(spec["command"], stdout=out_f, stderr=err_f, **kwargs)
+    proc = subprocess.Popen(cmd, stdout=out_f, stderr=err_f, **kwargs)
     (root / "_evo_child.pid").write_text(str(proc.pid), encoding="utf-8")
     timeout = spec.get("timeout_seconds")
     deadline = (time.monotonic() + float(timeout)) if timeout is not None else None
@@ -771,15 +791,112 @@ class SSHRemoteTarget:
             remote_ws = _rjoin(self._remote_root(), "runs", job_id, "workspace")
         return self.tail_remote_workspace(remote_ws, max_bytes=max_bytes)
 
-    def execute(self, command: str, *, timeout: int | None = None) -> tuple[int, str]:
+    def resolve_env_paths(self, env_spec: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not env_spec:
+            return None
+        from ..system.storage.environments import resolve_env_paths as _resolve_env_paths
+
+        tr = self._get_transport()
+        scratch = _rjoin(self._remote_root(), "scratch")
+        expanded = dict(env_spec)
+
+        def _expand_tilde(raw: str) -> str:
+            txt = str(raw or "").strip()
+            if not txt:
+                return ""
+            if txt == "~" or txt.startswith("~/"):
+                return tr.resolve_path(txt)
+            return txt
+
+        expanded["python"] = _expand_tilde(str(expanded.get("python") or ""))
+        expanded["activate_script"] = _expand_tilde(str(expanded.get("activate_script") or ""))
+        expanded["path_prepend"] = [
+            _expand_tilde(str(p)) for p in (expanded.get("path_prepend") or ()) if str(p).strip()
+        ]
+        return _resolve_env_paths(expanded, scratch, posix=True)
+
+    def check_remote_file(self, remote_path: str) -> bool:
+        raw = str(remote_path or "").strip()
+        if not raw:
+            return False
+        tr = self._get_transport()
+        target = tr.resolve_path(raw) if (raw == "~" or raw.startswith("~/")) else raw
+        return bool(tr.exists(target) and not tr.is_dir(target))
+
+    def _merge_launcher_env(
+        self,
+        base_env: dict[str, str],
+        env_spec: dict[str, Any] | None,
+    ) -> dict[str, str]:
+        merged = dict(base_env)
+        if not env_spec:
+            return merged
+        for k, v in (env_spec.get("env") or {}).items():
+            merged[str(k)] = str(v)
+        if env_spec.get("name"):
+            merged["EVO_ENV_NAME"] = str(env_spec["name"])
+        return merged
+
+    def _prepare_exec(
+        self,
+        tr: SSHTransport,
+        command: str,
+        env_spec: dict[str, Any] | None,
+        *,
+        seed: int | None = None,
+    ) -> tuple[str, dict[str, str]]:
+        resolved = self.resolve_env_paths(env_spec)
+        run_env = self._merge_launcher_env(self._base_env(seed=seed), resolved)
+        if not resolved:
+            return command, run_env
+        act = str(resolved.get("activate_script") or "").strip()
+        prepend = [str(p).strip() for p in (resolved.get("path_prepend") or ()) if str(p).strip()]
+        if isinstance(tr, ParamikoTransport):
+            parts: list[str] = []
+            if act:
+                parts.append(f". {shlex.quote(act)}")
+            if prepend:
+                joined = ":".join(prepend)
+                parts.append(f'export PATH={shlex.quote(joined)}:"$PATH"')
+            parts.append(command)
+            return " && ".join(parts), run_env
+        if prepend:
+            path_key = "PATH"
+            existing = run_env.get("PATH", "")
+            if not existing:
+                for k, v in os.environ.items():
+                    if k.upper() == "PATH":
+                        path_key = k
+                        existing = v
+                        break
+            existing_parts = [p for p in existing.split(os.pathsep) if p] if existing else []
+            merged_parts: list[str] = []
+            for p in [*prepend, *existing_parts]:
+                if p not in merged_parts:
+                    merged_parts.append(p)
+            run_env[path_key] = os.pathsep.join(merged_parts)
+        if act and os.name != "nt":
+            from ..system.storage.environments import wrap_shell_activate
+
+            command = wrap_shell_activate(command, act)
+        return command, run_env
+
+    def execute(
+        self,
+        command: str,
+        *,
+        timeout: int | None = None,
+        environment: dict[str, Any] | None = None,
+    ) -> tuple[int, str]:
         tr = self._get_transport()
         scratch = _rjoin(self._remote_root(), "scratch")
         tr.mkdir_p(scratch)
+        eff_cmd, run_env = self._prepare_exec(tr, command, environment)
         rc, stdout, stderr = tr.exec_command(
-            command,
+            eff_cmd,
             cwd=scratch,
             timeout=None,
-            env=self._base_env(),
+            env=run_env,
         )
         stdout = _remap_remote_text(stdout, scratch)
         stderr = _remap_remote_text(stderr, scratch)
@@ -999,6 +1116,7 @@ class SSHRemoteTarget:
         inline_code: str = "",
         args: list[str] | tuple[str, ...] = (),
         timeout_seconds: int | None = None,
+        environment: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         tr = self._get_transport()
         remote_dir = _rjoin(self._remote_root(), "diagnostics", run_id)
@@ -1013,20 +1131,25 @@ class SSHRemoteTarget:
             tr.link_or_copy(blob_remote, _rjoin(remote_ws, clean_rel))
         if inline_code.strip():
             tr.put_bytes(_rjoin(remote_ws, entrypoint), inline_code.encode("utf-8"))
-        py = self.config.remote_python or "python3"
-        command = [py, "-B", "-X", "utf8", entrypoint, *(str(a) for a in args)]
+        resolved_env = self.resolve_env_paths(environment)
+        spawn_py = self.config.remote_python or "python3"
+        effective_py = str((resolved_env or {}).get("python") or "").strip() or spawn_py
+        command = [effective_py, "-B", "-X", "utf8", entrypoint, *(str(a) for a in args)]
+        run_env = self._merge_launcher_env(self._base_env(), resolved_env)
         spec_payload = {
             "workspace": remote_ws,
             "command": command,
             "timeout_seconds": None,
-            "env": self._base_env(),
+            "env": run_env,
+            "path_prepend": list((resolved_env or {}).get("path_prepend") or ()),
+            "activate_script": str((resolved_env or {}).get("activate_script") or ""),
         }
         tr.put_bytes(_rjoin(remote_dir, "_evo_spec.json"), json.dumps(spec_payload).encode("utf-8"))
         tr.put_bytes(_rjoin(remote_dir, "_evo_launcher.py"), _REMOTE_LAUNCHER_SCRIPT.encode("utf-8"))
         tr.put_bytes(_rjoin(remote_dir, "_evo_spawn.py"), _REMOTE_SPAWN_SCRIPT.encode("utf-8"))
 
         spawn_rc, spawn_out, spawn_err = tr.exec_command(
-            shlex.join([py, "-B", "_evo_spawn.py"]),
+            shlex.join([spawn_py, "-B", "_evo_spawn.py"]),
             cwd=remote_dir,
             timeout=30,
             env=self._base_env(),
@@ -1223,10 +1346,12 @@ class SSHRemoteTarget:
         self.sync_manifest(job.manifest, artifacts, remote_ws)
         staged = self._stage_inputs(job, store, artifacts, remote_ws)
 
-        py = self.config.remote_python or "python3"
+        resolved_env = self.resolve_env_paths(job.spec.get("environment") or None)
+        spawn_py = self.config.remote_python or "python3"
+        effective_py = str((resolved_env or {}).get("python") or "").strip() or spawn_py
         custom_cmd = tuple(job.spec.get("command") or ())
         if custom_cmd:
-            command = [py if str(tok) == "{python}" else str(tok) for tok in custom_cmd] + [
+            command = [effective_py if str(tok) == "{python}" else str(tok) for tok in custom_cmd] + [
                 str(a) for a in (job.spec.get("args") or ())
             ]
         else:
@@ -1235,20 +1360,23 @@ class SSHRemoteTarget:
                 if job.spec.get("module")
                 else [job.spec["entrypoint"]]
             )
-            command = [py, *entry, *(str(a) for a in (job.spec.get("args") or ()))]
+            command = [effective_py, *entry, *(str(a) for a in (job.spec.get("args") or ()))]
 
+        run_env = self._merge_launcher_env(self._base_env(seed=int(job.spec.get("seed", 0))), resolved_env)
         spec_payload = {
             "workspace": remote_ws,
             "command": command,
             "timeout_seconds": None,
-            "env": self._base_env(seed=int(job.spec.get("seed", 0))),
+            "env": run_env,
+            "path_prepend": list((resolved_env or {}).get("path_prepend") or ()),
+            "activate_script": str((resolved_env or {}).get("activate_script") or ""),
         }
         tr.put_bytes(_rjoin(run_dir, "_evo_spec.json"), json.dumps(spec_payload).encode("utf-8"))
         tr.put_bytes(_rjoin(run_dir, "_evo_launcher.py"), _REMOTE_LAUNCHER_SCRIPT.encode("utf-8"))
         tr.put_bytes(_rjoin(run_dir, "_evo_spawn.py"), _REMOTE_SPAWN_SCRIPT.encode("utf-8"))
 
         spawn_rc, spawn_out, spawn_err = tr.exec_command(
-            shlex.join([py, "-B", "_evo_spawn.py"]),
+            shlex.join([spawn_py, "-B", "_evo_spawn.py"]),
             cwd=run_dir,
             timeout=30,
             env=self._base_env(),
@@ -1282,7 +1410,8 @@ class SSHRemoteTarget:
             "stderr.log": artifacts.put(stderr_clean),
             "execution.json": artifacts.put(encode({
                 "target": self.name,
-                "executable": py,
+                "env_name": str((resolved_env or {}).get("name") or job.spec.get("env_name") or ""),
+                "executable": effective_py,
                 "command": command,
                 "cwd": remote_ws,
                 "seed": job.spec["seed"],
@@ -1445,14 +1574,16 @@ class SSHRemoteTarget:
             check_entrypoint,
             runner or (job.spec.get("check_runner", "auto") if check_entrypoint == job.spec.get("check_entrypoint") else "auto"),
         )
-        py = self.config.remote_python or "python3"
+        resolved_env = self.resolve_env_paths(job.spec.get("environment") or None)
+        py = str((resolved_env or {}).get("python") or "").strip() or (self.config.remote_python or "python3")
 
         if selected_runner == "pytest":
             cmd = shlex.join([
                 py, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider",
                 "--junitxml", "outputs/pytest.xml", rel_entry, *(str(a) for a in args),
             ])
-            rc, stdout, stderr = tr.exec_command(cmd, cwd=check_dir, timeout=None, env=self._base_env())
+            eff_cmd, run_env = self._prepare_exec(tr, cmd, resolved_env)
+            rc, stdout, stderr = tr.exec_command(eff_cmd, cwd=check_dir, timeout=None, env=run_env)
             stdout = _remap_remote_text(stdout, check_dir)
             stderr = _remap_remote_text(stderr, check_dir)
             errors: list[str] = []
@@ -1509,7 +1640,8 @@ class SSHRemoteTarget:
             }
 
         cmd = shlex.join([py, "-B", "-X", "utf8", rel_entry, *(str(a) for a in args)])
-        rc, stdout, stderr = tr.exec_command(cmd, cwd=check_dir, timeout=None, env=self._base_env())
+        eff_cmd, run_env = self._prepare_exec(tr, cmd, resolved_env)
+        rc, stdout, stderr = tr.exec_command(eff_cmd, cwd=check_dir, timeout=None, env=run_env)
         stdout = _remap_remote_text(stdout, check_dir)
         stderr = _remap_remote_text(stderr, check_dir)
         errors = []
@@ -1718,8 +1850,21 @@ class SSHRemoteManager:
             self._instances[name] = inst
             return inst
 
-    def execute(self, target_name: str, command: str, *, timeout: int | None = None) -> tuple[int, str]:
-        return self.get_target(target_name).execute(command)
+    def execute(
+        self,
+        target_name: str,
+        command: str,
+        *,
+        timeout: int | None = None,
+        environment: dict[str, Any] | None = None,
+    ) -> tuple[int, str]:
+        return self.get_target(target_name).execute(command, timeout=timeout, environment=environment)
+
+    def resolve_env_paths(self, target_name: str, env_spec: dict[str, Any] | None) -> dict[str, Any] | None:
+        return self.get_target(target_name).resolve_env_paths(env_spec)
+
+    def check_remote_file(self, target_name: str, remote_path: str) -> bool:
+        return self.get_target(target_name).check_remote_file(remote_path)
 
     def list_dir(self, target_name: str, path: str = ".") -> str:
         return self.get_target(target_name).list_dir(path)
@@ -1968,10 +2113,10 @@ def ssh_module_factory(ctx):
         cancellation=ctx.cancellation,
     )
 
-    def _exec(call, command, timeout=None, target="local"):
+    def _exec(call, command, timeout=None, target="local", environment=None):
         if target == "local" or target not in targets_cfg:
             raise ValueError(f"ssh_remote cannot execute non-SSH target '{target}'")
-        rc, output = manager.execute(target, command)
+        rc, output = manager.execute(target, command, timeout=timeout, environment=environment)
         return {"returncode": rc, "output": output}
 
     def _diag(
@@ -1986,6 +2131,7 @@ def ssh_module_factory(ctx):
         args=None,
         timeout_seconds=None,
         target="local",
+        environment=None,
     ):
         if target == "local" or target not in targets_cfg:
             raise ValueError(f"ssh_remote cannot run diagnostic on non-SSH target '{target}'")
@@ -1997,6 +2143,7 @@ def ssh_module_factory(ctx):
             entrypoint=entrypoint,
             inline_code=code,
             args=args or (),
+            environment=environment,
         )
 
     def _export(cap, op, fn, props, req, out, perm):
@@ -2019,7 +2166,12 @@ def ssh_module_factory(ctx):
                 "process.execute",
                 "execute",
                 _exec,
-                {"command": {"type": "string"}, "timeout": {"type": ["integer", "null"]}, "target": {"type": "string"}},
+                {
+                    "command": {"type": "string"},
+                    "timeout": {"type": ["integer", "null"]},
+                    "target": {"type": "string"},
+                    "environment": {"type": ["object", "null"]},
+                },
                 ("command",),
                 {"type": "object"},
                 "process.execute",
@@ -2039,6 +2191,7 @@ def ssh_module_factory(ctx):
                     "args": {"type": "array", "items": {"type": "string"}},
                     "timeout_seconds": {"type": ["integer", "null"]},
                     "target": {"type": "string"},
+                    "environment": {"type": ["object", "null"]},
                 },
                 ("run_id", "kind", "purpose", "entrypoint"),
                 {"type": "object"},

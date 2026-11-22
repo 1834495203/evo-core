@@ -77,6 +77,8 @@ class LocalExperimentHarness:
             data_assets=assets,
             target=clean_target,
             command=cmd,
+            env_name=str(spec.env_name or "").strip(),
+            environment=dict(spec.environment or {}),
         )
         manifest = self.artifacts.freeze(Path(spec.source_dir), spec.files)
         if expected_manifest is not None and manifest != expected_manifest:

@@ -174,6 +174,7 @@ def annotate_tool(tool, registry=None):
         "verify_experiment": "experiment.verify",
         "get_execution_environment": "workspace.read",
         "register_experiment_dataset": "workspace.write", "list_experiment_datasets": "workspace.read",
+        "register_environment": "workspace.write", "list_environments": "workspace.read",
         "annotate_experiment": "notes.write", "list_modules": "workspace.read",
         "archive_research_report": "notes.write", "export_research_bundle": "notes.read",
     }
