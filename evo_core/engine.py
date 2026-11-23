@@ -555,6 +555,10 @@ class ResearchKernel:
                 if researcher and not state.metadata.get("user_pause_requested") and not state.metadata.get("budget_stop_requested"):
                     researcher.before_model()
                 outgoing = self._append_notices(state, outgoing)
+                if researcher and not state.metadata.get("user_pause_requested") and not state.metadata.get("budget_stop_requested"):
+                    wm = researcher.working_memory_message()
+                    if wm is not None:
+                        outgoing = [*outgoing, wm]
 
                 if state.metadata.get("user_pause_requested"):
                     state.status = "paused"

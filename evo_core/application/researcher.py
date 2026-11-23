@@ -12,7 +12,8 @@ from .services import notes_service
 from ..plugins.memory import MemoryPlugin
 from ..protocol import ToolDef
 from ..system.domain import checks_passed
-from ..system.research.evidence_contract import cited_source_ids, resolve_cited_experiment_ids
+from ..system.research.evidence_contract import cited_source_ids, pending_interpretations, resolve_cited_experiment_ids
+from ..system.research.notebook import NOTE_KINDS
 from ..system.research.tools import archive_tools
 
 
@@ -49,18 +50,14 @@ Every succeeded experiment cited in your final report MUST have a verification r
 A checker can be a pytest file or a script writing outputs/checks.json with named checks and boolean
 passed values.
 
-Use read_paper with focus_query when you need passages about a specific scientific question. The harness
-saves a reading receipt with the passage's source ID and locator. When a reading changes your understanding
-or your next action, write a short record_note before moving on. Include what you learned, what it changes
-or leaves unresolved, and the source ID in refs. A reading receipt records the excerpt; your note records your
-interpretation. Skip notes on irrelevant pages. Before rereading, check the notes and reading locators already saved.
-Batch a useful note with your next action when practical.
-Every returned document_ref has a reading overview with saved notes and coverage. On reopening it,
-use the overview first, then read an unread range or request view=content when you need to verify text.
-Attach notes directly with record_note(document_ref=...). Cite a source ID when a note relies on a paper passage.
-Use search_text to locate a claim or code passage before opening a long workspace document. It returns a pinned
-artifact reference and read_offset; pass both to read_evidence so your reading receipt and notes refer to that exact snapshot.
-For workspace text you want to annotate, open it with read_evidence(reference="workspace:<path>").
+Use `notebook` as your living research working memory across four categories: `goal` (research objectives, plans, pivots), `hypothesis` (claims and falsification criteria), `experiment` (interpretations, findings, limitations, flaws), and `literature` (paper synthesis).
+Long conversations are compacted automatically, and older tool outputs and reasoning are archived; only what you keep in `notebook` stays pinned in your `<research_notebook>` working memory on every turn.
+Pass `note_id` to revise an existing note in place (prior revisions are versioned automatically) and update `status` (`active`, `supported`, `refuted`, `inconclusive`, `superseded`, `archived`) as your understanding evolves. IDs mentioned in note text (such as `exp_...`, experiment names, or `paper-...`) are linked automatically.
+Use `read_paper` with `focus_query` when you need passages about a specific scientific question. The harness saves a reading receipt with the passage's source ID and locator. When a reading or experiment changes your understanding or next action, update `notebook` before moving on; skip notes on irrelevant pages. Before rereading, check the reading overview and existing notes.
+Every returned `document_ref` has a reading overview with saved notes and coverage. On reopening it, use the overview first, then read an unread range or request `view=content` when you need to verify text.
+Attach notes to a paper or archived text with `notebook(document_ref=...)`.
+Use `search_text` to locate a claim or code passage before opening a long workspace document. It returns a pinned artifact reference and `read_offset`; pass both to `read_evidence` so your reading receipt and notes refer to that exact snapshot.
+For workspace text you want to annotate, open it with `read_evidence(reference="workspace:<path>")`.
 
 Cite the papers you actually read and the experiment identifiers returned by the harness. Explain uncertainty
 and limits. Finish with your report in the final answer when the evidence supports it. Read long archived
@@ -580,28 +577,29 @@ class ResearcherTools:
         if (repeated or len(pending) >= 8) and state.model_calls - last_notice >= 12:
             state.metadata["last_reading_note_notice"] = state.model_calls
             state.add_notice(
-                "[Reading progress] Source passages saved without an observation or review: "
+                "[Reading progress] Source passages saved without a literature note: "
                 + ", ".join(pending[-4:])
-                + ". If they matter to your question, record the finding and its implication in record_note "
-                "with the relevant refs. Use saved findings to decide your next action."
+                + ". If they matter to your question, record or update your synthesis in notebook(kind='literature', ...) "
+                "so it stays in your active working memory."
             )
 
-    def record_note(self, kind, text, refs=None, scope="study", choice="", next_action="", outcome="", document_ref=""):
-        kind_aliases = {
-            "note": "observation",
-            "notes": "observation",
-            "finding": "observation",
-            "draft": "observation",
-            "lit_review": "review",
-            "literature_review": "review",
-            "plan": "method",
-        }
-        kind = kind_aliases.get(str(kind or "").strip().lower(), str(kind or "").strip().lower())
+    def notebook(
+        self,
+        text="",
+        kind="",
+        note_id="",
+        title="",
+        status="",
+        refs=None,
+        document_ref="",
+        scope="study",
+        outcome="",
+    ):
         if scope not in {"study", "project"}:
             raise ValueError("scope must be study or project")
         if outcome and outcome not in {"supported", "refuted", "inconclusive", "unassessed"}:
             raise ValueError("Unknown scientific outcome")
-        refs_list = list(refs or ())
+        refs_list = list(refs) if refs is not None else None
         if scope == "project" and not refs_list and document_ref:
             snapshot_hint = self.snapshot()
             for r in reversed(snapshot_hint["records"]):
@@ -609,14 +607,29 @@ class ResearcherTools:
                     r["details"].get("document_ref") == document_ref
                     or document_reference(r) == document_ref
                 ) and (r["kind"] == "source" or r["details"].get("reading_receipt")):
-                    refs_list.append(r["id"])
+                    refs_list = [r["id"]]
                     break
-        if scope == "project" and (self.project_notes is None or not refs_list):
-            raise ValueError("Project memory requires a configured notebook and evidence references")
+        if document_ref:
+            self.reading.validate_attachment(document_ref, self.snapshot()["records"])
+
+        record = self.system.notebook.upsert(
+            self.ctx.study_id,
+            note_id=note_id,
+            kind=kind,
+            text=text,
+            title=title,
+            status=status,
+            refs=refs_list,
+            document_ref=document_ref,
+            details={"scope": scope},
+        )
+
         memory_evidence = None
         if scope == "project":
+            if self.project_notes is None or not record.refs:
+                raise ValueError("Project memory requires a configured notebook and evidence references")
             snapshot = self.snapshot()
-            resolved = self.system.store.resolve_experiment_refs(self.ctx.study_id, refs_list)
+            resolved = record.refs
             memory_evidence = [
                 {"id": r["id"], "title": r["text"], "url": r["details"].get("url"),
                  "reading_depth": r["details"].get("reading_depth"), "locator": r["details"].get("locator")}
@@ -652,26 +665,31 @@ class ResearcherTools:
                     "Project memory must reference a read source, archived passage, diagnostic, checked experiment, or recorded failure. "
                     f"Available recent refs: sources={valid_sources}, jobs={valid_jobs}"
                 )
-        details = {"scope": scope}
-        if document_ref:
-            self.reading.validate_attachment(document_ref, self.snapshot()["records"])
-            details["document_ref"] = document_ref
-        if kind == "decision":
-            details.update(choice=choice, next_action=next_action)
-        record = self.system.notebook.record(self.ctx.study_id, kind, text, tuple(refs_list), details)
-        if kind in {"review", "observation", "decision", "hypothesis", "limitation"}:
-            pending = self.ctx.state.metadata.get("readings_without_notes", [])
-            noted = self.ctx.state.metadata.get("noted_readings", [])
+
+        pending = self.ctx.state.metadata.get("readings_without_notes", [])
+        noted = self.ctx.state.metadata.get("noted_readings", [])
+        if pending and record.refs:
             self.ctx.state.metadata["noted_readings"] = list(dict.fromkeys([
                 *noted, *(rid for rid in pending if rid in record.refs),
             ]))[-100:]
             self.ctx.state.metadata["readings_without_notes"] = [rid for rid in pending if rid not in record.refs]
+
         warning = project_note(self.ctx, record, memory_evidence=memory_evidence) if scope == "project" else None
         if outcome:
             study = self.system.store.get(self.ctx.study_id)
             self.system.store.revise(replace(study, scientific_outcome=outcome), "study.outcome_updated")
             self.ctx.state.scientific_outcome = outcome
-        result = {"record_id": record.id, "kind": kind, "refs": record.refs}
+
+        result = {
+            "note_id": record.id,
+            "record_id": record.id,
+            "kind": record.kind,
+            "title": record.details.get("title", ""),
+            "status": record.details.get("status", "active"),
+            "version": int(record.details.get("version") or 1),
+            "updated": bool(str(note_id or "").strip()),
+            "refs": list(record.refs),
+        }
         if document_ref:
             result["document_ref"] = document_ref
         if scope == "project":
@@ -736,7 +754,16 @@ class ResearcherTools:
                 item = next(r for r in snapshot["records"] if r["id"] == reference)
                 page = self.call("read_research_document", record_id=reference, offset=max(0, offset or 0),
                                  max_chars=max_chars)
+                revisions = self.system.notebook.history(self.ctx.study_id, reference) if item["kind"] in NOTE_KINDS else []
                 return {**page, "kind": item["kind"], "refs": item["refs"],
+                        "title": item["details"].get("title", ""),
+                        "status": item["details"].get("status", "active"),
+                        "version": int(item["details"].get("version") or 1),
+                        "updated_at": item["details"].get("updated_at", item.get("created_at", "")),
+                        **({"revisions": [{"version": rev["version"], "updated_at": rev["updated_at"],
+                                           "status": (rev["record"].get("details") or {}).get("status", ""),
+                                           "preview": str(rev["record"].get("text") or "")[:200]}
+                                          for rev in revisions[-5:]]} if revisions else {}),
                         "document_ref": item["details"].get("document_ref") or document_reference(item),
                         **({"read_span": item["details"]["read_span"]} if item["details"].get("read_span") else {})}
             result = self.call("inspect_experiment", job_id=reference, file_path=file_path)
@@ -762,7 +789,11 @@ class ResearcherTools:
                    query.casefold() in r["text"].casefold()][-limit:]
         jobs = snapshot["jobs"]
         return {
-            "notes": [{"id": r["id"], "kind": r["kind"], "text": r["text"][:280], "refs": r["refs"]}
+            "notes": [{"id": r["id"], "kind": r["kind"],
+                       "title": (r.get("details") or {}).get("title", ""),
+                       "status": (r.get("details") or {}).get("status", "active"),
+                       "version": int((r.get("details") or {}).get("version") or 1),
+                       "text": r["text"][:280], "refs": r["refs"]}
                       for r in records],
             "experiment_budget": snapshot["experiment_budget"],
             "diagnostics": self.engineering.recent(min(limit, 4)),
@@ -792,6 +823,13 @@ class ResearcherTools:
             self.ctx.state.add_notice("[Study progress index] " + json.dumps(self.progress_index(self.snapshot()),
                                                                             ensure_ascii=False))
 
+    def working_memory_message(self) -> dict | None:
+        """Return an ephemeral pinned working-memory block containing the living research notebook."""
+        rendered = self.system.notebook.render_context(self.snapshot())
+        if not rendered:
+            return None
+        return {"role": "user", "content": rendered}
+
     def progress_index(self, snapshot):
         from ..runtime.checkpoint import write_checkpoint
 
@@ -818,8 +856,8 @@ class ResearcherTools:
                 item["failure"] = experiment_failure(job, self.system.artifacts, source_root=self.ctx.workspace)
             return item
 
-        notes = [r for r in snapshot["records"] if r["kind"] in
-                 {"question", "hypothesis", "decision", "observation", "limitation", "review"}]
+        notes = [r for r in snapshot["records"]
+                 if r["kind"] in NOTE_KINDS and (r.get("details") or {}).get("status", "active") != "archived"]
         records = snapshot["records"]
         reading_refs = list(dict.fromkeys(
             ref for r in reversed(records) if (ref := document_reference(r) or r["details"].get("document_ref"))
@@ -831,16 +869,22 @@ class ResearcherTools:
                                                               "next_unread_offset", "recent_readings")})
         index = {
             "question": snapshot["study"]["direction"][:500],
+            "phase": snapshot["study"].get("phase", "intake"),
             "experiment_budget": snapshot["experiment_budget"],
             "latest_successful_run": job_index(latest),
             "latest_checked_result": job_index(checked),
             "last_failure": job_index(failure),
             "unchecked_successful_runs": [j["id"] for j in jobs if j["status"] == "succeeded" and not j.get("checks")],
+            "uninterpreted_experiments": pending_interpretations(snapshot),
             "pending_experiments": [job_index(j) for j in jobs if j["status"] in {"queued", "running"}][-4:],
             "recent_diagnostics": self.engineering.recent(2),
             "recent_readings": recent_readings,
-            "recent_notes": [{"id": r["id"], "kind": r["kind"], "preview": r["text"][:180], "refs": r["refs"][:4]}
-                             for r in notes[-4:]],
+            "recent_notes": [{"id": r["id"], "kind": r["kind"],
+                              "title": (r.get("details") or {}).get("title", ""),
+                              "status": (r.get("details") or {}).get("status", "active"),
+                              "version": int((r.get("details") or {}).get("version") or 1),
+                              "preview": r["text"][:180], "refs": r["refs"][:4]}
+                             for r in notes[-6:]],
         }
         write_checkpoint(self.ctx.run_dir / "progress_index.json", index, getattr(self.ctx.llm_client, "api_key", None))
         return index
@@ -905,15 +949,22 @@ class ResearcherTools:
         for lit_extra in ("search_semantic_scholar", "search_github", "fetch_webpage"):
             if lit_extra in self.registry:
                 tools.append(self.registry[lit_extra])
-        add("record_note", "Record a question, hypothesis, method, literature review, observation, decision, or limitation. "
-            "Use document_ref to attach directly to a paper or archived text. Use kind=document for a standalone document note. "
-            "For useful readings, record the finding and its implication, and pass source IDs in refs. Use kind=review for a literature review. "
-            "Project scope saves a reusable note with evidence references. Decisions require choice and next_action.",
-            self.record_note, ("notes.write",), {"kind": string, "text": string, "refs": strings,
-            "scope": {"enum": ["study", "project"]}, "document_ref": string,
-            "choice": {"enum": ["continue", "pivot", "park", "report"]},
-            "next_action": string, "outcome": {"enum": ["supported", "refuted", "inconclusive", "unassessed"]}},
-            ("kind", "text"))
+        add("notebook", "Create or update a living research note (goal, hypothesis, experiment, or literature). "
+            "Pass note_id to revise an existing note or update its status in place (prior revisions are versioned automatically). "
+            "Active notes stay pinned in your <research_notebook> working memory across context compaction. "
+            "Experiment/paper/note IDs mentioned in text are linked automatically. "
+            "Use document_ref to attach directly to a paper: or artifact: reference, and scope='project' for reusable cross-study notes.",
+            self.notebook, ("notes.write",), {
+                "kind": {"type": "string", "enum": ["goal", "hypothesis", "experiment", "literature"]},
+                "text": string,
+                "note_id": string,
+                "title": string,
+                "status": {"type": "string", "enum": ["active", "supported", "refuted", "inconclusive", "superseded", "archived"]},
+                "refs": strings,
+                "document_ref": string,
+                "scope": {"enum": ["study", "project"]},
+                "outcome": {"enum": ["supported", "refuted", "inconclusive", "unassessed"]},
+            }, ())
         add("read_evidence", "Read evidence by reference. For artifact:, paper: or workspace: texts, the overview "
             "shows prior reading and linked notes. Use view=content for the original page. With no reference, "
             "browse study evidence or search project memory with scope=project.",
@@ -922,7 +973,7 @@ class ResearcherTools:
             "offset": integer, "max_chars": integer, "view": {"enum": ["auto", "overview", "content"]}})
         add("search_text", "Find literal text in workspace files (target='local' or a remote target) or an archived artifact. Results include a pinned artifact reference, "
             "line, match offset and a nearby read offset. Pass the reference and read_offset to read_evidence, then attach useful notes "
-            "with record_note(document_ref=...).",
+            "with notebook(document_ref=...).",
             self.search_workspace_text, ("workspace.read",),
             {"query": string, "path": string, "reference": string, "limit": integer,
              "case_sensitive": boolean, "target": string}, ("query",))

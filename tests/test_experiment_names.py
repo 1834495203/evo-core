@@ -128,7 +128,7 @@ def test_names_work_through_tools_approval_results_notes_and_report(tmp_path):
         assert note["details"]["refs"] == [up["job_id"]]
         note = invoke("write_long_term_note", kind="observation", text="Baseline measured", refs=["独立基线"])
         assert note["details"]["refs"] == [up["job_id"]]
-        observation = invoke("record_research_note", kind="observation", text="Producer ready", refs=["独立基线"])
+        observation = invoke("notebook", kind="experiment", text="Producer ready", refs=["独立基线"])
         assert observation["refs"] == [up["job_id"]]
         system = session.ctx.research_system
         snapshot = system.queries.snapshot(session.ctx.study_id)

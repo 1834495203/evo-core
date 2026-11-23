@@ -42,7 +42,7 @@ def _single_cfg(tmp_path: Path, run: str = "meta"):
     return cfg
 
 
-def test_record_note_accepts_unlinked_observations_diagnostics_paper_prefixes_and_aliases(
+def test_notebook_accepts_unlinked_notes_diagnostics_paper_prefixes_and_aliases(
     tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setattr(
@@ -71,7 +71,7 @@ def test_record_note_accepts_unlinked_observations_diagnostics_paper_prefixes_an
                     _tool("write_file", file_path="probe.py", content="print('diag ok')\n"),
                     _tool("run_diagnostic", purpose="Run quick check", entrypoint="probe.py", kind="environment"),
                     _tool("read_paper", reference="https://example.test/p1"),
-                    _tool("record_note", kind="note", text="Freeform pilot hypothesis/observation without refs."),
+                    _tool("notebook", kind="experiment", text="Freeform pilot finding without refs."),
                 )
             if calls == 2:
                 diag = _out(messages, "run_diagnostic")
@@ -80,34 +80,34 @@ def test_record_note_accepts_unlinked_observations_diagnostics_paper_prefixes_an
                 paper_doc_ref = paper["document_ref"]
                 return _resp(
                     _tool(
-                        "record_note",
-                        kind="finding",
+                        "notebook",
+                        kind="experiment",
                         text="Diagnostic confirmed environment and paper reading.",
                         refs=[f"diagnostic:{diag_id}", paper_doc_ref],
                         scope="project",
                     ),
                     _tool(
-                        "record_note",
-                        kind="observation",
+                        "notebook",
+                        kind="literature",
                         text="Auto-linked via document_ref.",
                         document_ref=paper_doc_ref,
                         scope="project",
                     ),
-                    _tool("record_note", kind="decision", text="Proceed to main sweep."),
+                    _tool("notebook", kind="goal", text="Proceed to main sweep."),
                 )
             return LLMResponse(f"Observed via {diag_id} and {paper_doc_ref}.", "")
 
-    res = ResearchKernel(cfg, llm_client=Model()).run("Test tolerant record_note")
+    res = ResearchKernel(cfg, llm_client=Model()).run("Test tolerant notebook")
     assert res.status == "completed", res.error
     snap = SqliteResearchStore(Path(cfg.run_dir) / "system/research.sqlite3").snapshot(res.study_id)
-    obs = [r for r in snap["records"] if r["kind"] == "observation"]
-    assert len(obs) == 3
-    assert obs[0]["details"]["evidence_status"] == "unlinked"
-    assert diag_id in obs[1]["refs"]
-    assert any(r.startswith("note-") for r in obs[1]["refs"])
-    assert obs[2]["refs"]
-    decisions = [r for r in snap["records"] if r["kind"] == "decision"]
-    assert decisions[0]["details"]["choice"] == "continue"
+    exp_notes = [r for r in snap["records"] if r["kind"] == "experiment"]
+    assert len(exp_notes) == 2
+    assert diag_id in exp_notes[1]["refs"]
+    assert any(r.startswith("note-") for r in exp_notes[1]["refs"])
+    lit_notes = [r for r in snap["records"] if r["kind"] == "literature"]
+    assert len(lit_notes) == 1 and lit_notes[0]["refs"]
+    goals = [r for r in snap["records"] if r["kind"] == "goal"]
+    assert len(goals) == 1 and goals[0]["text"] == "Proceed to main sweep."
 
 
 def test_record_note_rejects_foreign_diagnostic_reference(tmp_path: Path) -> None:

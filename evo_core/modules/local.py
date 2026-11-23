@@ -442,7 +442,7 @@ class LocalContexts:
         if approximate_tokens(messages) + int(header_tokens) >= int(limit * edit_fraction):
             tool_indices = [
                 i for i, m in enumerate(messages)
-                if m.get("role") == "tool" and m.get("name") not in {"think", "write_long_term_note", "record_research_note"}
+                if m.get("role") == "tool" and m.get("name") not in {"notebook", "write_long_term_note"}
             ]
             for idx in tool_indices[:-keep_recent_tools] if keep_recent_tools > 0 else tool_indices:
                 text = str(messages[idx].get("content") or "")

@@ -9,8 +9,8 @@ from ..delivery.bundle import export_bundle
 
 def archive_tools(ctx, *, allow_literature=False):
     def record_document(kind, text, refs=None, details=None, name=""):
-        if kind in {"report", "source", "stage"}:
-            raise ValueError("Use archive_research_report, read_paper_fulltext/record_research_note or set_research_focus for this kind")
+        if kind in {"report", "source"}:
+            raise ValueError("Use archive_research_report or read_paper/notebook for this kind")
         doc_details = dict(details or {})
         clean_name = str(name or doc_details.get("name") or "").strip()
         if clean_name:

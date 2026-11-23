@@ -803,7 +803,7 @@ class LiteratureSearchPlugin(BasePlugin):
             f"Enabled search tools ({providers}): use `search_arxiv`, `search_openalex`, `search_github`, "
             "`search_semantic_scholar`, `fetch_webpage`, and `read_paper_fulltext` directly instead of writing ad-hoc "
             "HTTP scrapers. Always prefer `read_paper_fulltext` before reproducing a paper so formulas/protocols are verified, "
-            "and record verified sources in `literature_notes.md` (and `record_research_note` when harness is enabled)."
+            "and record verified sources in `literature_notes.md` (and `notebook` when harness is enabled)."
         )
 
     def tools(self, ctx: HookContext) -> list[ToolDef]:

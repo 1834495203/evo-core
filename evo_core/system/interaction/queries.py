@@ -26,9 +26,12 @@ class ResearchQueries:
         jobs = snapshot["jobs"]
         coding = list(coding_tasks or ())
         sources_count = sum(1 for r in records if r.get("kind") == "source")
-        decisions_count = sum(1 for r in records if r.get("kind") == "decision")
+        goals_count = sum(1 for r in records if r.get("kind") == "goal")
+        hypotheses_count = sum(1 for r in records if r.get("kind") == "hypothesis")
+        experiment_notes_count = sum(1 for r in records if r.get("kind") == "experiment")
+        literature_notes_count = sum(1 for r in records if r.get("kind") == "literature")
         reports_count = sum(1 for r in records if r.get("kind") == "report")
-        notes_count = sum(1 for r in records if r.get("kind") not in {"source", "decision", "report", "stage", "search"})
+        notes_count = goals_count + hypotheses_count + experiment_notes_count + literature_notes_count
         exp_by_status = {
             status: sum(1 for j in jobs if j.get("status") == status)
             for status in ("queued", "running", "succeeded", "failed", "superseded")
@@ -40,12 +43,12 @@ class ResearchQueries:
         checked_experiments = sum(1 for j in jobs if checks_passed(j) is True)
         if reports_count > 0:
             inferred_stage = "reporting"
-        elif checked_experiments > 0:
+        elif checked_experiments > 0 or experiment_notes_count > 0:
             inferred_stage = "analyzing"
         elif jobs:
             inferred_stage = "experimenting"
-        elif sources_count > 0 or notes_count > 0 or decisions_count > 0:
-            inferred_stage = "literature_and_planning"
+        elif sources_count > 0 or notes_count > 0:
+            inferred_stage = "planning"
         else:
             inferred_stage = "intake"
         return {
@@ -56,7 +59,11 @@ class ResearchQueries:
                 "inferred_stage": inferred_stage,
                 "sources_count": sources_count,
                 "notes_count": notes_count,
-                "decisions_count": decisions_count,
+                "goals_count": goals_count,
+                "hypotheses_count": hypotheses_count,
+                "experiment_notes_count": experiment_notes_count,
+                "literature_notes_count": literature_notes_count,
+                "decisions_count": goals_count,
                 "reports_count": reports_count,
                 "experiments_by_status": exp_by_status,
                 "coding_tasks_by_status": coding_by_status,

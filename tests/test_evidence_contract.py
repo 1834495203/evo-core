@@ -45,7 +45,7 @@ def test_require_verification_enforces_checks_passed_not_just_nonempty_checks():
     documented_refuted = _snapshot(
         checks=[{"name": "sanity", "passed": False}],
         outcome="refuted",
-        records=[{"kind": "limitation", "refs": ["exp_1"], "text": "exp_1 failed sanity check"}],
+        records=[{"kind": "experiment", "refs": ["exp_1"], "text": "exp_1 failed sanity check"}],
     )
     assert delivery_issues(documented_refuted, "Report cites exp_1.", require_verification=True) == []
 

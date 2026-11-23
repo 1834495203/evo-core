@@ -257,25 +257,6 @@ def build_core_tools(state: RunState, ctx: HookContext) -> list[ToolDef]:
             for r in rows
         )
 
-    def write_todos(todos: list[dict[str, Any]]) -> str:
-        cleaned: list[dict[str, str]] = []
-        for idx, item in enumerate(todos, start=1):
-            if not isinstance(item, dict):
-                continue
-            cleaned.append(
-                {
-                    "id": str(item.get("id") or idx),
-                    "content": str(item.get("content") or ""),
-                    "status": str(item.get("status") or "pending"),
-                }
-            )
-        state.todos = cleaned
-        summary = "\n".join(f"- [{t['status']}] ({t['id']}) {t['content']}" for t in cleaned)
-        return f"Updated {len(cleaned)} todo(s):\n{summary}" if summary else "Cleared todo list."
-
-    def think(reflection: str) -> str:
-        return "Reflection recorded."
-
     tools = [
         ToolDef(
             name="ls",
@@ -394,44 +375,6 @@ def build_core_tools(state: RunState, ctx: HookContext) -> list[ToolDef]:
             description="List all background processes launched in this run and their current status.",
             parameters={"type": "object", "properties": {}},
             handler=list_processes,
-        ),
-        ToolDef(
-            name="write_todos",
-            description="Maintain a structured list of research stages and their status (pending/in_progress/completed).",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "todos": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "id": {"type": "string"},
-                                "content": {"type": "string"},
-                                "status": {
-                                    "type": "string",
-                                    "enum": ["pending", "in_progress", "completed"],
-                                },
-                            },
-                            "required": ["content", "status"],
-                        },
-                    }
-                },
-                "required": ["todos"],
-            },
-            handler=write_todos,
-        ),
-        ToolDef(
-            name="think",
-            description="Record brief private reasoning before major hypotheses, experimental pivots, or sanity checks.",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "reflection": {"type": "string", "description": "Concise reasoning checkpoint."},
-                },
-                "required": ["reflection"],
-            },
-            handler=think,
         ),
     ]
     if ctx.research_system is not None:

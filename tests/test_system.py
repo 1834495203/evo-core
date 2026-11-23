@@ -145,15 +145,12 @@ def test_pause_does_not_erase_an_already_running_experiment(tmp_path):
     assert system.store.get(study.id).status == "running"
 
 
-def test_references_cannot_use_unfinished_or_foreign_study_experiments(tmp_path):
+def test_references_cannot_use_foreign_study_records(tmp_path):
     system, study, spec = setup_study(tmp_path)
-    job = system.harness.submit(study.id, 1, spec, "first")
-    with pytest.raises(ValueError, match="not an observed result"):
-        system.notebook.record(study.id, "observation", "Premature claim", (job.id,))
     other = system.controller.create("Another study")
     source = system.notebook.source(other.id, "A source", "https://example.org/paper", "Read excerpt", "Section 2")
     with pytest.raises(ValueError):
-        system.notebook.record(study.id, "observation", "Wrong evidence", (source.id,))
+        system.notebook.upsert(study.id, kind="experiment", text="Wrong evidence", refs=(source.id,))
 
 
 def test_literature_review_reacts_to_plan_version_and_suggestions_do_not_change_scope(tmp_path):

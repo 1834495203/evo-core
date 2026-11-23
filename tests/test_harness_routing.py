@@ -80,14 +80,13 @@ def test_existing_module_and_result_path_register_real_evidence(runtime):
     assert job["status"] == "succeeded", job
     assert job["metrics"] == {"mean": 1.5}
     snapshot = ctx.research_system.queries.snapshot(ctx.study_id)
-    assert snapshot["study"]["phase"] == "intake"
+    assert snapshot["study"]["phase"] == "analyzing"
     assert pending_interpretations(snapshot) == [job["job_id"]]
     state.model_calls += 1
     assert plugin.before_tool_call(state, "submit_experiment", {}, ctx).action == "allow"
-    tools["record_research_note"].handler(kind="observation", text="Measured mean=1.5", refs=[job["job_id"]])
+    tools["notebook"].handler(kind="experiment", text="Measured mean=1.5", refs=[job["job_id"]])
     assert plugin.before_tool_call(state, "submit_experiment", {}, ctx).action == "allow"
-    tools["record_research_note"].handler(kind="decision", text="Validate and report", refs=[job["job_id"]],
-                                       choice="report", next_action="Check results")
+    tools["notebook"].handler(kind="goal", text="Validate and report", refs=[job["job_id"]])
     checked = json.loads(tools["verify_experiment"].handler(job["job_id"], "src/check.py"))
     assert checked["checks_passed"] is True
     report = f"Measured mean 1.5, based on {job['job_id']}."
@@ -162,25 +161,25 @@ def test_checker_must_produce_fresh_checks_not_reuse_experiment_output(runtime):
 
 def test_honest_no_execution_is_inconclusive(runtime):
     kernel, plugin, state, ctx, tools = runtime
-    tools["record_research_note"].handler(kind="limitation", text="Resources unavailable; no empirical conclusion.")
-    tools["set_research_focus"].handler("reporting", "Deliver limitations", "inconclusive")
+    tools["notebook"].handler(kind="experiment", text="Resources unavailable; no empirical conclusion.", outcome="inconclusive")
     assert delivery_issues(ctx.research_system.queries.snapshot(ctx.study_id), "No experiments executed.") == []
 
 
 def test_experiments_and_delivery_need_no_stages_sources_summaries_or_decisions(runtime):
     kernel, plugin, state, ctx, tools = runtime
     assert "get_research_workflow" not in tools
-    tools["set_research_focus"].handler("free-form investigation", "Choose autonomously")
+    assert "set_research_focus" not in tools
+    assert "record_research_note" not in tools
     prepare_project(ctx)
     first = submit(tools, "autonomous-first")
     state.model_calls += 1
     assert plugin.before_tool_call(state, "submit_experiment", {}, ctx).action == "allow"
     submit(tools, "autonomous-second")
-    assert ctx.research_system.store.get(ctx.study_id).phase == "free-form investigation"
+    assert ctx.research_system.store.get(ctx.study_id).phase == "analyzing"
     checked = tools["verify_experiment"].handler(first["job_id"], "src/check.py")
     assert json.loads(checked)["checks_passed"] is True
     snapshot = ctx.research_system.queries.snapshot(ctx.study_id)
-    assert not any(n["kind"] in {"source", "summary", "decision", "observation"} for n in snapshot["records"])
+    assert not any(n["kind"] in {"source", "goal", "hypothesis", "experiment", "literature"} for n in snapshot["records"])
     report = f"Measured mean=1.5, supported by {first['job_id']}. Other work need not be included."
     assert delivery_issues(snapshot, report) == []
     (ctx.workspace / "final_report.md").write_text(report, encoding="utf-8")

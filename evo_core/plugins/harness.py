@@ -54,12 +54,11 @@ class ResearchHarnessPlugin(BasePlugin):
             "Persist documents when useful with record_research_document; query_research_records/read_research_document recover history. archive_research_report stores a report.\n"
             "Project modules: find_papers returns candidates; add_paper explicitly admits paper cards; read_library_paper retrieves full text on demand (supports focus_query). "
             "Use write_long_term_note/search_long_term_notes/read_long_term_note for cross-run tasks, goals, ideas and experiment notes (`refs` link IDs), or annotate_experiment to attach notes directly to an experiment.\n"
-            "Formal experiments, literature notes, observations, hypotheses, and decisions are tracked externally:\n"
-            "- Use `record_research_note` for sources, reproductions, observations, hypotheses, methods, decisions, and limitations.\n"
-            "- Optional: use set_research_focus to record a free-form focus label and next action.\n"
+            "Formal experiments and living research notes (goals, hypotheses, experiment interpretations, and literature synthesis) are tracked externally:\n"
+            "- Use `notebook` to create or update living notes (`goal`, `hypothesis`, `experiment`, `literature`). Pass `note_id` to revise an existing note or update its `status` (`active`/`supported`/`refuted`/`inconclusive`/`superseded`/`archived`) in place.\n"
             "- Use `submit_experiment` (with `outputs/metrics.json` or custom `metrics_path`) to run frozen, reproducible experiments (`wait=false` allows parallel execution, then collect via `poll_experiments`).\n"
             "- Use verify_experiment with pytest tests or a check script. Auto mode runs test_*.py / *_test.py through pytest and generates checks.json; other scripts must write outputs/checks.json. Choose check_runner explicitly when needed.\n"
-            "- Write your own experiment descriptions, interpretations, flaws, or exclusion notes via annotate_experiment and record_research_note.\n"
+            "- Write your own experiment descriptions, interpretations, flaws, or exclusion notes via `annotate_experiment` and `notebook`.\n"
             "- With harness enabled, ALL reportable measurements (including calibration, pilots, baselines and sweeps) "
             "MUST use submit_experiment."
             "\n- Scripts may keep their own JSON result path: supply metrics_path to submit_experiment."
@@ -313,40 +312,35 @@ class ResearchHarnessPlugin(BasePlugin):
                 raise ValueError("Experiment belongs to another study")
             return job
 
-        def record_research_note(
-            kind: str,
-            text: str,
+        def notebook(
+            text: str = "",
+            kind: str = "",
+            note_id: str = "",
+            title: str = "",
+            status: str = "",
             refs: list[str] | None = None,
-            choice: str = "",
-            next_action: str = "",
-            url: str = "",
-            excerpt: str = "",
-            locator: str = "",
+            outcome: str = "",
         ) -> str:
             system, study_id = _require_system()
-            ref_tuple = tuple(str(r) for r in (refs or []))
-            if kind == "decision":
-                rec = system.controller.decide(study_id, choice, text, ref_tuple, next_action)
-            elif kind == "source":
-                if url and url.startswith(("http://", "https://")):
-                    rec = system.notebook.source(
-                        study_id,
-                        text,
-                        url,
-                        excerpt or text,
-                        locator or "cited source",
-                    )
-                else:
-                    study = system.store.get(study_id)
-                    rec = system.notebook.record(
-                        study_id,
-                        "source",
-                        text,
-                        ref_tuple,
-                        details={"url": url, "excerpt": excerpt or text, "locator": locator or "note", "plan_version": study.plan_version},
-                    )
-            else:
-                rec = system.notebook.record(study_id, kind, text, ref_tuple)
+            if outcome and outcome not in {"unassessed", "supported", "refuted", "inconclusive"}:
+                raise ValueError("Unknown scientific outcome")
+            rec = system.notebook.upsert(
+                study_id,
+                note_id=note_id,
+                kind=kind,
+                text=text,
+                title=title,
+                status=status,
+                refs=refs,
+            )
+            if outcome:
+                study = system.store.get(study_id)
+                system.store.revise(
+                    replace(study, scientific_outcome=outcome),
+                    "study.outcome_updated",
+                )
+                if isinstance(ctx.state, RunState):
+                    ctx.state.scientific_outcome = outcome
 
             if system.modules is not None and system.modules.has_capability("notes.store"):
                 from ..application.projections import project_note
@@ -355,35 +349,15 @@ class ResearchHarnessPlugin(BasePlugin):
             if isinstance(ctx.state, RunState):
                 self._write_live_snapshot(ctx.state, ctx)
             return json.dumps(
-                {"record_id": rec.id, "kind": rec.kind, "refs": list(rec.refs)},
-                ensure_ascii=False,
-            )
-
-        def set_research_focus(phase: str, next_action: str, scientific_outcome: str = "") -> str:
-            system, study_id = _require_system()
-            if scientific_outcome and scientific_outcome not in {"unassessed", "supported", "refuted", "inconclusive"}:
-                raise ValueError("Unknown scientific outcome")
-            study = system.controller.focus(study_id, phase, next_action)
-            system.notebook.record(study_id, "stage", next_action, details={"phase": phase})
-            study = system.store.get(study_id)
-            if scientific_outcome:
-                if scientific_outcome not in {"unassessed", "supported", "refuted", "inconclusive"}:
-                    raise ValueError("scientific_outcome must be unassessed, supported, refuted, or inconclusive")
-                study = system.store.revise(
-                    replace(study, scientific_outcome=scientific_outcome),
-                    "study.outcome_updated",
-                )
-                if isinstance(ctx.state, RunState):
-                    ctx.state.scientific_outcome = scientific_outcome
-            if isinstance(ctx.state, RunState):
-                self._write_live_snapshot(ctx.state, ctx)
-            return json.dumps(
                 {
-                    "study_id": study.id,
-                    "phase": study.phase,
-                    "plan_version": study.plan_version,
-                    "next_action": study.next_action,
-                    "scientific_outcome": study.scientific_outcome,
+                    "note_id": rec.id,
+                    "record_id": rec.id,
+                    "kind": rec.kind,
+                    "title": rec.details.get("title", ""),
+                    "status": rec.details.get("status", "active"),
+                    "version": int(rec.details.get("version") or 1),
+                    "updated": bool(str(note_id or "").strip()),
+                    "refs": list(rec.refs),
                 },
                 ensure_ascii=False,
             )
@@ -776,49 +750,34 @@ class ResearchHarnessPlugin(BasePlugin):
         from ..modules.tools import module_tools
         return module_tools(ctx) + archive_tools(ctx) + [
             ToolDef(
-                name="record_research_note",
+                name="notebook",
                 description=(
-                    "Record an evidence-linked research note into the durable ledger "
-                    "(source, question, reproduction, observation, hypothesis, method, decision, limitation)."
+                    "Create or update a living research note (goal, hypothesis, experiment, or literature). "
+                    "Pass note_id to revise an existing note or update its status in place; prior revisions are versioned automatically."
                 ),
                 parameters={
                     "type": "object",
                     "properties": {
                         "kind": {
                             "type": "string",
-                            "enum": ["source", "question", "reproduction", "observation", "hypothesis", "method", "decision", "limitation"],
+                            "enum": ["goal", "hypothesis", "experiment", "literature"],
                         },
-                        "text": {"type": "string", "description": "Explicit scientific statement or finding."},
-                        "refs": {"type": "array", "items": {"type": "string"}, "description": "Experiment names/IDs or note IDs."},
-                        "choice": {"type": "string", "description": "For decision: continue | pivot | park | report."},
-                        "next_action": {"type": "string", "description": "For decision: concrete next action."},
-                        "url": {"type": "string", "description": "For source: paper/code URL."},
-                        "excerpt": {"type": "string", "description": "For source: read passage excerpt."},
-                        "locator": {"type": "string", "description": "For source: page/section locator."},
-                    },
-                    "required": ["kind", "text"],
-                },
-                handler=record_research_note,
-            ),
-            ToolDef(
-                name="set_research_focus",
-                description="Optionally describe current focus and next action; labels impose no execution order.",
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "phase": {
+                        "text": {"type": "string", "description": "Note content (Markdown supported)."},
+                        "note_id": {"type": "string", "description": "Optional existing note ID to update in place."},
+                        "title": {"type": "string", "description": "Optional short title."},
+                        "status": {
                             "type": "string",
-                            "description": "Optional free-form focus label; does not control execution.",
+                            "enum": ["active", "supported", "refuted", "inconclusive", "superseded", "archived"],
                         },
-                        "next_action": {"type": "string"},
-                        "scientific_outcome": {
+                        "refs": {"type": "array", "items": {"type": "string"}, "description": "Optional experiment/source/note IDs."},
+                        "outcome": {
                             "type": "string",
                             "enum": ["unassessed", "supported", "refuted", "inconclusive"],
                         },
                     },
-                    "required": ["phase", "next_action"],
+                    "required": [],
                 },
-                handler=set_research_focus,
+                handler=notebook,
             ),
             ToolDef(
                 name="submit_experiment",

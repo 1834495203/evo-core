@@ -332,8 +332,8 @@ def test_native_model_loop_and_context_compaction_use_json_ports(tmp_path):
             if tools is None: return LLMResponse("Summary preserving the research question", "", input_tokens=3, output_tokens=2)
             self.calls += 1
             if self.calls > 5: return LLMResponse("Finished honestly", "")
-            args = {"kind": "question", "text": "Question " + str(self.calls)}
-            tool = ToolCallRequest(str(self.calls), "record_note", json.dumps(args), args)
+            args = {"kind": "goal", "text": "Question " + str(self.calls)}
+            tool = ToolCallRequest(str(self.calls), "notebook", json.dumps(args), args)
             return LLMResponse("", "", tool_calls=[tool])
     cfg = config(tmp_path)
     cfg.plugins.compactor.context_limit_tokens = 100

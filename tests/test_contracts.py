@@ -284,7 +284,7 @@ def test_sdk_usage_report_and_owner_qualified_note_projection(tmp_path):
         second = session.invoke("write_long_term_note", {"kind": "observation", "text": "Observed A", "refs": [ref.__dict__]})
         assert second.status == "completed" and "projection_warning" not in second.data
         records = session.ctx.research_system.queries.snapshot(session.ctx.study_id)["records"]
-        assert [r["kind"] for r in records] == ["hypothesis", "observation"]
+        assert [r["kind"] for r in records] == ["hypothesis", "experiment"]
         assert records[1]["refs"] == [records[0]["id"]]
         assert session.ctx.module_registry.resolve(ref).data["text"] == "Hypothesis A"
         with session.kernel.llm.scope("coder"):

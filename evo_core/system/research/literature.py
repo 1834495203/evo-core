@@ -44,7 +44,7 @@ class LiteratureReviewPolicy:
             )
 
         if study["phase"] == "method":
-            observations = [n for n in notes if n["kind"] == "observation"]
+            observations = [n for n in notes if n["kind"] == "experiment"]
             if latest["details"].get("plan_version") != study["plan_version"] or (
                 observations and latest["created_at"] < observations[-1]["created_at"]
             ):

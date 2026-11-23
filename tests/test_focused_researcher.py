@@ -18,11 +18,12 @@ from evo_core.system.storage.artifacts import ArtifactStore
 
 
 TOOLS = {
-    "find_papers", "read_paper", "read_evidence", "record_note",
+    "find_papers", "read_paper", "read_evidence", "notebook",
     "ls", "read_file", "write_file", "edit_file", "execute",
     "run_experiment", "wait_for_evidence", "verify_experiment",
     "run_diagnostic", "search_text",
     "register_experiment_dataset", "list_experiment_datasets",
+    "register_environment", "list_environments",
 }
 
 
@@ -68,7 +69,7 @@ def test_experiment_first_and_project_memory_through_research_kernel(tmp_path):
         step += 1
         if step == 1:
             return response(
-                tool("record_note", kind="hypothesis", text="The fixture returns a deterministic score."),
+                tool("notebook", kind="hypothesis", text="The fixture returns a deterministic score."),
                 tool("write_file", file_path="experiment.py",
                      content="import json\nfrom pathlib import Path\ndef score(): return 7\n"
                      "if __name__ == '__main__':\n"
@@ -89,11 +90,11 @@ def test_experiment_first_and_project_memory_through_research_kernel(tmp_path):
             assert res_exp["checks_passed"] is True
             store = SqliteResearchStore(Path(cfg.run_dir) / "system/research.sqlite3")
             UserCommandInbox(store).send(store.list_studies()[0]["id"], "pause")
-            return response(tool("record_note", kind="hypothesis", text="This write is blocked by pause."))
+            return response(tool("notebook", kind="hypothesis", text="This write is blocked by pause."))
         if step == 3:
             res_exp = output(messages, "run_experiment")
             job_id = res_exp["job_id"]
-            return response(tool("record_note", kind="observation", text="The fixture score was 7.",
+            return response(tool("notebook", kind="experiment", text="The fixture score was 7.",
                                  refs=[job_id], scope="project"))
         job_id = output(messages, "run_experiment")["job_id"]
         return LLMResponse(f"The fixture score was 7 ({job_id}).", "")
@@ -199,7 +200,7 @@ def test_single_agent_delivers_two_incremental_checked_results(tmp_path):
             if calls == 3:
                 assert output(messages, "read_evidence")["content"].rstrip().endswith(" end")
                 return response(
-                    tool("record_note", kind="observation", text="The pilot produced score 1.", refs=[first["job_id"]]),
+                    tool("notebook", kind="experiment", text="The pilot produced score 1.", refs=[first["job_id"]]),
                     tool("edit_file", file_path="pilot.py", old_string="'score': 1", new_string="'score': 2"),
                     tool("run_experiment", name="follow-up", purpose="Try a revised implementation",
                          comparison="Compare revised implementation to pilot", metrics=["score"],
@@ -309,8 +310,8 @@ def test_single_agent_records_focused_passage_and_linked_note(tmp_path, monkeypa
             if calls == 3:
                 page = output(messages, "read_paper")
                 assert page["source_id"] == source and page["previously_read"]
-                assert "[Reading progress]" in messages[-1]["content"]
-                return response(tool("record_note", kind="observation",
+                assert any("[Reading progress]" in (m.get("content") or "") for m in messages)
+                return response(tool("notebook", kind="literature",
                                      text="The predicates are exact in this traversal. Compare against post-filtering.",
                                      refs=[source], document_ref=document_ref, scope="project"))
             return LLMResponse(f"The fixture uses exact attribute predicates ({source}).", "")
@@ -321,7 +322,7 @@ def test_single_agent_records_focused_passage_and_linked_note(tmp_path, monkeypa
     passage = next(r for r in snapshot["records"] if r["id"] == source)
     assert passage["details"]["read_span"]["focus_query"] == "exact attribute predicates"
     assert len([r for r in snapshot["records"] if r["details"].get("read_span")]) == 1
-    assert any(r["kind"] == "observation" and r["refs"] == [source] for r in snapshot["records"])
+    assert any(r["kind"] == "literature" and r["refs"] == [source] for r in snapshot["records"])
 
     class Reuse:
         api_key = Reader.api_key
@@ -364,7 +365,7 @@ def test_single_agent_long_text_overview_and_notes_survive_resume(tmp_path):
                 reference = index["document_ref"]
                 assert index["reading_status"] == "unread" and index["note_count"] == 0
                 return response(
-                    tool("record_note", kind="document", text="Intent: check the opening argument.", document_ref=reference),
+                    tool("notebook", kind="literature", text="Intent: check the opening argument.", document_ref=reference),
                     tool("read_evidence", reference=reference),
                 )
             if stage == 3:
@@ -376,7 +377,7 @@ def test_single_agent_long_text_overview_and_notes_survive_resume(tmp_path):
                 page = output(messages, "read_evidence")
                 assert "useful first premise" in page["content"]
                 assert page["reading_status"] == "partially_read" and page["next_offset"] == 48
-                return response(tool("record_note", kind="document", text="The opening repeats the first premise.",
+                return response(tool("notebook", kind="literature", text="The opening repeats the first premise.",
                                      document_ref=reference, refs=[page["reading_id"]], scope="project"))
             if stage == 5:
                 return LLMResponse("Reading completed for this session.", "")
@@ -450,7 +451,7 @@ def test_single_agent_restart_reattaches_submitted_experiment(tmp_path, monkeypa
             assert result["metrics"] == {"score": 1} and result["checks_passed"]
             assert result.get("recovered", False) is (not save_receipt)
             assert sum(m.get("name") == "write_file" for m in messages) == 2
-            assert "[Study progress index]" in messages[-1]["content"]
+            assert any("[Study progress index]" in (m.get("content") or "") for m in messages)
             return LLMResponse("The pilot measured the reference score of 1 (exp_1).", "")
 
     restored = ResearchKernel(cfg, llm_client=ResumedModel()).run(question, resume=True)

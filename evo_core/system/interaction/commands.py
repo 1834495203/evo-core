@@ -42,7 +42,7 @@ class UserCommandInbox:
                     kind = command["kind"]
                     if kind == "change_direction":
                         study = replace(study, direction=command["text"], plan_version=study.plan_version + 1,
-                                        next_action="Consider the updated direction.")
+                                        phase="intake", next_action="Consider the updated direction.")
                     elif kind in {"pause", "resume"}:
                         study = replace(study, status="paused" if kind == "pause" else "running")
                     # A suggestion is delivered for consideration; it is not automatically accepted.

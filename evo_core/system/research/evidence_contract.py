@@ -36,9 +36,17 @@ def resolve_cited_experiment_ids(report: str, job_ids: Iterable[str],
     return resolved, unknown
 
 
+_INTERPRETING_KINDS = frozenset({"experiment", "goal", "hypothesis", "literature"})
+
+
 def pending_interpretations(snapshot: dict) -> list[str]:
-    interpreted = {ref for note in snapshot["records"]
-                   if note["kind"] in {"observation", "limitation"} for ref in note["refs"]}
+    interpreted = {
+        ref
+        for note in snapshot["records"]
+        if note["kind"] in _INTERPRETING_KINDS
+        and (note.get("details") or {}).get("status", "active") != "archived"
+        for ref in note["refs"]
+    }
     return [j["id"] for j in snapshot["jobs"]
             if j["status"] in {"succeeded", "failed"} and j["id"] not in interpreted]
 
@@ -63,7 +71,7 @@ def delivery_issues(
         if allow_literature and cited_source_ids(snapshot, report):
             return issues
         honest_no_execution = (snapshot["study"]["scientific_outcome"] == "inconclusive"
-                               and any(n["kind"] == "limitation" for n in snapshot["records"]))
+                               and any(n["kind"] in _INTERPRETING_KINDS for n in snapshot["records"]))
         if not honest_no_execution:
             issues.append("No registered experiment evidence. Shell-generated result files do not satisfy the harness contract. "
                           "Submit experiments, or explicitly record an inconclusive outcome and the execution limitation.")
@@ -79,7 +87,8 @@ def delivery_issues(
         documented_failures = {
             ref
             for rec in snapshot.get("records") or ()
-            if rec.get("kind") in {"limitation", "observation"}
+            if rec.get("kind") in _INTERPRETING_KINDS
+            and (rec.get("details") or {}).get("status", "active") != "archived"
             for ref in (rec.get("refs") or ())
         }
         for key in sorted(cited & jobs.keys()):

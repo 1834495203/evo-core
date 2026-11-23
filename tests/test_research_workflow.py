@@ -32,10 +32,8 @@ def note(s, kind, text, refs=(), **details):
 
 def test_full_workflow_through_runtime_neutral_tools(session, monkeypatch):
     s = session
-    focus = lambda phase: call(s, "set_research_focus", phase=phase, next_action="Perform " + phase)
-    call(s, "set_research_focus", phase="custom research focus", next_action="Choose freely")
-    focus("literature")
-    question = note(s, "question", "Does an additive prediction bias improve squared error on centered synthetic data?")
+    question = call(s, "notebook", kind="goal", title="Research question",
+                    text="Does an additive prediction bias improve squared error on centered synthetic data?")["note_id"]
     from evo_core.plugins import literature
     fixture_text = "Explicit test fixture, not a real publication. Squared error is (prediction-target)**2. " * 120
     monkeypatch.setattr(literature, "fetch_paper_content", lambda *a, **kw: {
@@ -48,7 +46,6 @@ def test_full_workflow_through_runtime_neutral_tools(session, monkeypatch):
         path.unlink()
     assert call(s, "read_research_document", record_id=source, max_chars=32000)["content"] == fixture_text
     note(s, "review", "Fixture only: compare biases on the same samples; squared error is the metric.", [source])
-    focus("reproduction")
     code = """import json, sys, statistics
 from pathlib import Path
 bias = float(sys.argv[1]) if len(sys.argv)>1 else 0
@@ -83,15 +80,13 @@ if __name__=='__main__': unittest.main()
     note(s, "reproduction", "Reproduced zero error for the identity predictor.", [rid, source])
     observation = note(s, "observation", "Identity prediction has MSE zero on these deterministic samples.", [rid])
     note(s, "summary", "Reproduction complete; investigate the proposed bias.", [observation])
-    call(s, "record_research_note", kind="decision", text="Test the bias despite the expected limitation.",
-         refs=[observation], choice="continue", next_action="Compare candidate biases")
-    focus("investigation")
+    call(s, "notebook", kind="goal", text="Test the bias despite the expected limitation.",
+         refs=[observation])
     note(s, "hypothesis", "A nonzero additive bias will improve MSE.", [observation])
     note(s, "method", "Compare biases 0, 1 and -1; the latter two are candidate/ablation.", [question])
     call(s, "read_paper_fulltext", identifier_or_url="https://example.test/fixture", focus_query="squared error")
     note(s, "review", "Refreshed fixture review predicts no improvement; retain the falsifiable comparison.", [source, observation])
     note(s, "protocol", "Shared deterministic data; bias=0 baseline, bias=1 method, bias=-1 ablation. No sampling CI is claimed.", [source])
-    focus("method")
     # Same batch can run independently in parallel.
     baseline = submit("baseline", 0, False)
     candidate = submit("candidate", 1, False)
@@ -103,19 +98,17 @@ if __name__=='__main__': unittest.main()
             note(s, "observation", f"Measured MSE={job['metrics']['mse']}", [job["job_id"]])
     note(s, "summary", "Compared baseline/candidate; retain their actual measurements and run ablation.",
          [baseline["job_id"], candidate["job_id"]])
-    call(s, "record_research_note", kind="decision", text="Check the ablation before concluding.",
-         refs=[candidate["job_id"]], choice="continue", next_action="Ablation")
+    call(s, "notebook", kind="goal", text="Check the ablation before concluding.",
+         refs=[candidate["job_id"]])
     ablation = submit("ablation", -1)
     note(s, "observation", "Ablation MSE is also 1.", [ablation["job_id"]])
-    focus("validation")
     ids = [rid, baseline["job_id"], candidate["job_id"], ablation["job_id"]]
     for job_id in ids:
         assert call(s, "verify_experiment", job_id=job_id, check_entrypoint="check.py")["checks_passed"] is True
     note(s, "limitation", "Deterministic toy fixture; no novelty, population inference or real literature claim.", ids)
     summary = note(s, "summary", "Hypothesis refuted: baseline MSE=0, candidate/ablation MSE=1; no improvement.", ids)
-    call(s, "record_research_note", kind="decision", text="Stop this direction and report the negative result.",
-         refs=[summary], choice="report", next_action="Archive results and reproduction instructions")
-    call(s, "set_research_focus", phase="reporting", next_action="Deliver", scientific_outcome="refuted")
+    call(s, "notebook", kind="goal", text="Stop this direction and report the negative result.",
+         refs=[summary], outcome="refuted")
     # A small SVG visualizes the actual archived measurements; the bundle preserves its report path.
     figure = s.ctx.workspace / "figures" / "mse.svg"
     figure.parent.mkdir()
@@ -145,8 +138,9 @@ if __name__=='__main__': unittest.main()
         assert archive.read("figures/mse.svg") == figure.read_bytes()
 
 
-def test_review_cannot_be_satisfied_by_an_uncited_or_non_source_note(session):
-    question = note(session, "question", "A question is not literature evidence")
-    result = session.call("record_research_document", {"kind":"review", "text":"Read nothing", "refs":[question]})
-    assert "TOOL ERROR" in result
-    assert call(session, "query_research_records", kind="review")["total"] == 0
+def test_literature_note_is_tolerant_and_editable(session):
+    question = note(session, "goal", "A question about baseline methods")
+    created = call(session, "notebook", kind="literature", text="Initial literature takeaway", refs=[question])
+    assert created["kind"] == "literature" and created["version"] == 1
+    revised = call(session, "notebook", note_id=created["note_id"], text="Updated literature synthesis", status="active")
+    assert revised["note_id"] == created["note_id"] and revised["version"] == 2

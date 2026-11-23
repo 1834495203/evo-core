@@ -28,6 +28,14 @@ class SqliteResearchStore:
                     id TEXT PRIMARY KEY, revision INTEGER NOT NULL, body TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS records (
                     id TEXT PRIMARY KEY, study_id TEXT NOT NULL REFERENCES studies(id), body TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS record_revisions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    record_id TEXT NOT NULL REFERENCES records(id),
+                    study_id TEXT NOT NULL REFERENCES studies(id),
+                    version INTEGER NOT NULL,
+                    body TEXT NOT NULL,
+                    updated_at TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS record_revisions_by_record ON record_revisions(record_id, version);
                 CREATE TABLE IF NOT EXISTS jobs (
                     id TEXT PRIMARY KEY, study_id TEXT NOT NULL REFERENCES studies(id),
                     request_key TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL,
@@ -139,6 +147,52 @@ class SqliteResearchStore:
                     return
         raise ValueError(f"Reference is missing or belongs to another study: {ref}")
 
+    @staticmethod
+    def _advance_phase(study: Study, target: str) -> Study:
+        order = {
+            "intake": 0,
+            "planning": 1,
+            "experimenting": 2,
+            "analyzing": 3,
+            "reporting": 4,
+        }
+        cur_rank = order.get(study.phase, -1)
+        tgt_rank = order.get(target, -1)
+        if tgt_rank > cur_rank and cur_rank >= 0:
+            return replace(study, phase=target)
+        return study
+
+    def get_record(self, study_id: str, record_id: str) -> ResearchRecord:
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT body FROM records WHERE id=? AND study_id=?",
+                (record_id, study_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown record: {record_id}")
+            data = json.loads(row[0])
+            return ResearchRecord(
+                id=data["id"],
+                study_id=data["study_id"],
+                kind=data["kind"],
+                text=data["text"],
+                refs=tuple(data.get("refs") or ()),
+                details=dict(data.get("details") or {}),
+                created_at=data.get("created_at", now()),
+            )
+
+    def record_history(self, study_id: str, record_id: str) -> list[dict[str, Any]]:
+        with self.connection() as db:
+            rows = db.execute(
+                "SELECT version, body, updated_at FROM record_revisions "
+                "WHERE study_id=? AND record_id=? ORDER BY version ASC",
+                (study_id, record_id),
+            ).fetchall()
+            return [
+                {"version": r["version"], "updated_at": r["updated_at"], "record": json.loads(r["body"])}
+                for r in rows
+            ]
+
     def append(self, record: ResearchRecord, *, expected_revision: int | None = None) -> Study:
         with self.connection(write=True) as db:
             study = self.study_in(db, record.study_id)
@@ -147,10 +201,65 @@ class SqliteResearchStore:
             for ref in record.refs:
                 self._validate_ref_belongs_to_study(db, study.id, ref)
             db.execute("INSERT INTO records VALUES(?,?,?)", (record.id, study.id, encode(document(record))))
-            if record.kind == "decision":
+            if record.kind == "report":
+                study = replace(study, phase="reporting")
+            elif record.kind in {"experiment", "observation", "limitation"}:
+                has_finished_job = db.execute(
+                    "SELECT 1 FROM jobs WHERE study_id=? AND status IN ('succeeded','failed') LIMIT 1",
+                    (study.id,),
+                ).fetchone() is not None
+                study = self._advance_phase(study, "analyzing" if has_finished_job else "planning")
+            elif record.kind in {"goal", "hypothesis", "literature", "source"}:
+                study = self._advance_phase(study, "planning")
+            if record.kind == "goal":
+                explicit_phase = str(record.details.get("phase") or "").strip()
+                if explicit_phase:
+                    study = replace(study, phase=explicit_phase)
+                next_act = str(record.details.get("next_action") or record.details.get("title") or record.text.strip()[:160]).strip()
+                if next_act:
+                    study = replace(study, next_action=next_act)
+            elif record.kind == "decision" and record.details.get("next_action"):
                 study = replace(study, next_action=record.details["next_action"])
             updated = self.update_in(db, study)
             self.event(db, study.id, f"research.{record.kind}", document(record))
+            return updated
+
+    def update_record(self, record: ResearchRecord, *, expected_revision: int | None = None) -> Study:
+        with self.connection(write=True) as db:
+            study = self.study_in(db, record.study_id)
+            if expected_revision is not None and study.revision != expected_revision:
+                raise ConflictError("Evidence arrived or the plan changed; refresh the snapshot")
+            row = db.execute(
+                "SELECT body FROM records WHERE id=? AND study_id=?",
+                (record.id, study.id),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown record: {record.id}")
+            for ref in record.refs:
+                self._validate_ref_belongs_to_study(db, study.id, ref)
+            old_body = row[0]
+            old_data = json.loads(old_body)
+            old_version = int((old_data.get("details") or {}).get("version") or 1)
+            db.execute(
+                "INSERT INTO record_revisions(record_id, study_id, version, body, updated_at) VALUES(?,?,?,?,?)",
+                (record.id, study.id, old_version, old_body, now()),
+            )
+            db.execute(
+                "UPDATE records SET body=? WHERE id=? AND study_id=?",
+                (encode(document(record)), record.id, study.id),
+            )
+            if record.kind == "goal":
+                explicit_phase = str(record.details.get("phase") or "").strip()
+                if explicit_phase:
+                    study = replace(study, phase=explicit_phase)
+                if record.details.get("status", "active") == "active":
+                    next_act = str(record.details.get("next_action") or record.details.get("title") or record.text.strip()[:160]).strip()
+                    if next_act:
+                        study = replace(study, next_action=next_act)
+            elif record.kind == "experiment":
+                study = self._advance_phase(study, "analyzing")
+            updated = self.update_in(db, study)
+            self.event(db, study.id, "research.note_updated", document(record))
             return updated
 
     def revise(self, study: Study, kind: str) -> Study:
@@ -197,6 +306,7 @@ class SqliteResearchStore:
             if name:
                 db.execute("INSERT INTO experiment_names VALUES(?,?,?)",
                            (study.id, experiment_name_key(name), job.id))
+            study = self._advance_phase(study, "experimenting")
             self.update_in(db, replace(study,
                 next_action=f"Collect and interpret experiment {name or job.id}: {job.spec['purpose']}"))
             self.event(db, study.id, "experiment.queued", {"job_id": job.id, "name": name, "purpose": job.spec["purpose"]}, "harness")
@@ -287,8 +397,10 @@ class SqliteResearchStore:
             if study.plan_version == job.plan_version and previous_status != job.status:
                 label = job.spec.get("name") or job.id
                 if job.status in {"succeeded", "failed"}:
+                    study = self._advance_phase(study, "analyzing")
                     study = replace(study, next_action=f"Experiment {label} finished; its results are available.")
                 elif previous_status is None and job.status in {"queued", "running"}:
+                    study = self._advance_phase(study, "experimenting")
                     study = replace(study, next_action=f"Collect and interpret experiment {label}: {job.spec.get('purpose', '')}")
             self.update_in(db, study)
             if previous_status != job.status:
@@ -414,6 +526,7 @@ class SqliteResearchStore:
                        (finished.status, encode(document(finished)), finished.id))
             current = self.study_in(db, job.study_id)
             if current.plan_version == job.plan_version:
+                current = self._advance_phase(current, "analyzing")
                 current = replace(current, next_action=f"Experiment {job.spec.get('name') or job.id} finished; its results are available.")
             self.update_in(db, current)
             self.event(db, job.study_id, "experiment.finished", {"job_id": job.id, "result": result}, worker_id)
