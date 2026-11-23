@@ -333,10 +333,19 @@ class ResearcherTools:
             "results_dir": result.get("results_dir") or f"results/{canonical_id}",
         }
         if not result.get("checks_passed"):
+            if latest.get("returncode") is not None:
+                receipt["returncode"] = latest.get("returncode")
             if latest.get("stderr"):
                 receipt["stderr_tail"] = str(latest["stderr"])[-800:]
             if latest.get("stdout"):
                 receipt["stdout_tail"] = str(latest["stdout"])[-500:]
+            if not receipt["errors"] and not receipt["failed_checks"]:
+                detail = str(latest.get("error") or "").strip()
+                if not detail and latest.get("returncode") not in (None, 0):
+                    detail = f"Checker exited with code {latest.get('returncode')}."
+                if not detail:
+                    detail = "Checker returned checks_passed=False with no failed_checks details; inspect stderr_tail/stdout_tail."
+                receipt["errors"] = [detail]
         return receipt
 
     def recover_tool(self, record):
@@ -495,9 +504,9 @@ class ResearcherTools:
             for item in candidates
         ]
 
-    def read_paper(self, reference, offset=None, max_chars=12000, focus_query="", view="auto"):
+    def read_paper(self, reference, offset=None, max_chars=8000, focus_query="", section="", view="auto"):
         reference = reference.removeprefix("paper:")
-        max_chars = min(max(1, max_chars), 2400)
+        max_chars = min(max(1, max_chars), 8000)
         if reference.startswith(("note-", "https://", "http://")):
             for record in reversed(self.snapshot()["records"]):
                 if record["kind"] != "source":
@@ -519,10 +528,12 @@ class ResearcherTools:
         overview = self.reading.overview(records, document_ref)
         if view == "overview":
             return overview
-        if view == "auto":
+        req_offset = max(0, int(offset or 0))
+        if view == "auto" and not section.strip():
             if focus_query.strip():
                 for rec in reversed(self.reading.records_for(records, document_ref)):
-                    if rec["details"]["read_span"].get("focus_query") == focus_query.strip():
+                    rspan = rec["details"]["read_span"]
+                    if rspan.get("focus_query") == focus_query.strip() and int(rspan.get("offset", 0) or 0) == req_offset:
                         repeated = {"source_id": rec["id"], "previously_read": True}
                         self.track_reading(repeated)
                         return {**overview, **repeated}
@@ -534,12 +545,15 @@ class ResearcherTools:
                     end = min(end, overview["total_chars"])
                 if self.reading.covers(records, document_ref, max(0, offset), end):
                     return overview
+        lib_view = view if view in {"outline", "tables", "equations"} else "content"
         result = self.call(
             "read_library_paper",
             paper_id=reference,
-            offset=max(0, offset or 0),
+            offset=req_offset,
             limit=min(16000, max_chars),
             focus_query=focus_query,
+            section=section,
+            view=lib_view,
         )
         if result.get("source_id"):
             self.track_reading(result)
@@ -841,10 +855,11 @@ class ResearcherTools:
         if report_path.is_file():
             existing = report_path.read_text(encoding="utf-8")
             from ..system.research.evidence_contract import delivery_issues
+            require_verification = bool(getattr(self.ctx.config.plugins.harness, "require_verification", False))
             if (
                 existing.strip()
-                and delivery_issues(snapshot, text, allow_literature=True)
-                and not delivery_issues(snapshot, existing, allow_literature=True)
+                and delivery_issues(snapshot, text, allow_literature=True, require_verification=require_verification)
+                and not delivery_issues(snapshot, existing, allow_literature=True, require_verification=require_verification)
             ):
                 report_text = existing
         cited, _ = resolve_cited_experiment_ids(report_text, jobs, jobs)
@@ -881,11 +896,15 @@ class ResearcherTools:
             add("find_papers", "Find paper candidates with short previews. Pass a candidate ID to read_paper.",
                 self.find_papers, ("literature.read",), {"query": string, "limit": integer}, ("query",))
         if "read_library_paper" in self.registry:
-            add("read_paper", "Open a paper, its reading progress, and linked notes. Use focus_query to find relevant "
-                "passages. Use view=overview to inspect without reading, or view=content to explicitly reread.",
+            add("read_paper", "Open a paper, its reading progress, and linked notes. Use view=outline for structure/tables/equations index, "
+                "view=tables or view=equations for extracted tables/formulas, section='...' for a specific section, "
+                "focus_query for relevant passages (paginated via offset/next_offset), view=overview without reading, or view=content to reread.",
                 self.read_paper, ("literature.read", "literature.write"),
                 {"reference": string, "offset": integer, "max_chars": integer, "focus_query": string,
-                 "view": {"enum": ["auto", "overview", "content"]}}, ("reference",))
+                 "section": string, "view": {"enum": ["auto", "overview", "content", "outline", "tables", "equations"]}}, ("reference",))
+        for lit_extra in ("search_semantic_scholar", "search_github", "fetch_webpage"):
+            if lit_extra in self.registry:
+                tools.append(self.registry[lit_extra])
         add("record_note", "Record a question, hypothesis, method, literature review, observation, decision, or limitation. "
             "Use document_ref to attach directly to a paper or archived text. Use kind=document for a standalone document note. "
             "For useful readings, record the finding and its implication, and pass source IDs in refs. Use kind=review for a literature review. "

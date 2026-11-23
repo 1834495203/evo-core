@@ -1143,7 +1143,8 @@ class ResearchHarnessPlugin(BasePlugin):
         system.reports.export(study_id, system.root / "reports" / f"{study_id}.md")
         report_path = ctx.workspace / "final_report.md"
         report = report_path.read_text(encoding="utf-8") if report_path.is_file() else ""
-        issues = delivery_issues(snap, report, allow_literature=True)
+        require_verification = bool(getattr(ctx.config.plugins.harness, "require_verification", False))
+        issues = delivery_issues(snap, report, allow_literature=True, require_verification=require_verification)
         if issues:
             return TurnDecision(action="revise", source=self.name, feedback="\n".join(issues))
         self._write_live_snapshot(state, ctx)

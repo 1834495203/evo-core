@@ -313,7 +313,7 @@ class LocalLiterature:
         """Public card access; callers never depend on the documents backend."""
         return self.documents.get(paper_id)
 
-    def read(self, paper_id, offset=0, limit=16000, focus_query=""):
+    def read(self, paper_id, offset=0, limit=16000, focus_query="", section="", view="content"):
         paper = self.documents.get(paper_id)
         details = paper["details"]
         if not details.get("content_hash"):
@@ -324,13 +324,43 @@ class LocalLiterature:
             self.documents.put("paper", paper["text"], record_id=paper_id, **details)
         content = self.artifacts.read(details["content_hash"]).decode()
         cap = max(1, min(32000, limit))
+        start = max(0, int(offset or 0))
+        base_loc = str(details.get("locator") or "").strip()
+
+        if view == "outline":
+            from ..plugins.literature import format_outline
+            outline_txt = format_outline(content, max_chars=cap)
+            return {"paper_id": paper_id, "text": outline_txt, "total_chars": len(content),
+                    "next_offset": None, "locator": f"{base_loc} | outline".strip(" |")}
+
+        if view == "tables":
+            from ..plugins.literature import format_tables
+            tbl_txt, next_off = format_tables(content, offset=start, cap=cap)
+            return {"paper_id": paper_id, "text": tbl_txt, "total_chars": len(content),
+                    "next_offset": next_off, "locator": f"{base_loc} | tables".strip(" |")}
+
+        if view == "equations":
+            from ..plugins.literature import format_equations
+            eq_txt, next_off = format_equations(content, offset=start, cap=cap)
+            return {"paper_id": paper_id, "text": eq_txt, "total_chars": len(content),
+                    "next_offset": next_off, "locator": f"{base_loc} | equations".strip(" |")}
+
+        if section and str(section).strip():
+            from ..plugins.literature import extract_section_text
+            sec_txt, sec_loc, next_off, spans = extract_section_text(content, str(section), offset=start, cap=cap)
+            locator = f"{base_loc} | {sec_loc}".strip(" |")
+            return {"paper_id": paper_id, "text": sec_txt, "total_chars": len(content),
+                    "next_offset": next_off, "locator": locator, "read_spans": spans}
+
         if focus_query and str(focus_query).strip():
-            from ..plugins.literature import _select_focused_excerpt
-            excerpt, focus_loc = _select_focused_excerpt(content, str(focus_query), cap)
-            locator = f"{details.get('locator') or ''} | {focus_loc}".strip(" |")
+            from ..plugins.literature import _select_focused_excerpt_with_spans
+            excerpt, focus_loc, next_off, spans = _select_focused_excerpt_with_spans(
+                content, str(focus_query), cap, offset=start
+            )
+            locator = f"{base_loc} | {focus_loc}".strip(" |")
             return {"paper_id": paper_id, "text": excerpt, "total_chars": len(content),
-                    "next_offset": None, "locator": locator}
-        start = max(0, offset)
+                    "next_offset": next_off, "locator": locator, "read_spans": spans}
+
         return {"paper_id": paper_id, "text": content[start:start+cap], "total_chars": len(content),
                 "next_offset": start+cap if start+cap < len(content) else None, "locator": details.get("locator")}
 

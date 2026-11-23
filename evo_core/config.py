@@ -72,6 +72,7 @@ class HarnessPluginConfig:
     executor: str = "local"  # local | docker | ssh
     max_archive_bytes: int = 40_000_000
     mlflow_tracking_uri: str | None = None
+    require_verification: bool = False
 
 
 @dataclass

@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterable
 import re
 
+from ..domain import checks_passed
+
 
 def resolve_cited_experiment_ids(report: str, job_ids: Iterable[str],
                                  job_names: dict[str, str] | None = None) -> tuple[set[str], set[str]]:
@@ -48,7 +50,13 @@ def cited_source_ids(snapshot: dict, report: str) -> set[str]:
     )}
 
 
-def delivery_issues(snapshot: dict, report: str, *, allow_literature=False) -> list[str]:
+def delivery_issues(
+    snapshot: dict,
+    report: str,
+    *,
+    allow_literature: bool = False,
+    require_verification: bool = False,
+) -> list[str]:
     jobs = {j["id"]: j for j in snapshot["jobs"]}
     issues = []
     if not jobs:
@@ -66,8 +74,24 @@ def delivery_issues(snapshot: dict, report: str, *, allow_literature=False) -> l
         issues.append(f"Report cites unknown experiment IDs: {sorted(unknown)}.")
     if report and not cited and any(j["status"] == "succeeded" for j in jobs.values()):
         issues.append("Report must cite the ledger experiment names or IDs underlying its experimental results.")
-    for key in sorted(cited & jobs.keys()):
-        job = jobs[key]
-        if job["status"] == "succeeded" and not job.get("checks"):
-            issues.append(f"Cited experiment {key} has not been independently checked. Use verify_experiment.")
+    if require_verification:
+        outcome = (snapshot.get("study") or {}).get("scientific_outcome")
+        documented_failures = {
+            ref
+            for rec in snapshot.get("records") or ()
+            if rec.get("kind") in {"limitation", "observation"}
+            for ref in (rec.get("refs") or ())
+        }
+        for key in sorted(cited & jobs.keys()):
+            job = jobs[key]
+            if job["status"] != "succeeded":
+                continue
+            passed = checks_passed(job)
+            if passed is None:
+                issues.append(f"Cited experiment {key} has not been independently checked. Use verify_experiment.")
+            elif passed is False and (outcome == "supported" or key not in documented_failures):
+                issues.append(
+                    f"Cited experiment {key} failed verification (checks_passed=False). "
+                    "Fix and re-verify with verify_experiment, or record its failure as a limitation."
+                )
     return issues

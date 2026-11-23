@@ -54,7 +54,10 @@ def archive_tools(ctx, *, allow_literature=False):
     def archive_report(content, refs):
         system = ctx.research_system
         snapshot = system.queries.snapshot(ctx.study_id)
-        issues = delivery_issues(snapshot, content, allow_literature=allow_literature)
+        cfg = getattr(ctx, "config", None)
+        hcfg = getattr(getattr(cfg, "plugins", None), "harness", None)
+        require_verification = bool(getattr(hcfg, "require_verification", False))
+        issues = delivery_issues(snapshot, content, allow_literature=allow_literature, require_verification=require_verification)
         if issues:
             raise ValueError("\n".join(issues))
         images = []

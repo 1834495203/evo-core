@@ -108,8 +108,16 @@ def module_tools(ctx):
         expose("list_papers", "Search admitted paper cards (title, abstract, notes), without full-text payloads.", list_papers,
                {"query": string, "tag": string, "limit": {"type": "integer"}})
 
-        def read_library_paper(paper_id, offset=0, limit=16000, focus_query=""):
-            out = _call_supported(lib.read, paper_id=paper_id, offset=offset, limit=limit, focus_query=focus_query)
+        def read_library_paper(paper_id, offset=0, limit=16000, focus_query="", section="", view="content"):
+            out = _call_supported(
+                lib.read,
+                paper_id=paper_id,
+                offset=offset,
+                limit=limit,
+                focus_query=focus_query,
+                section=section,
+                view=view,
+            )
             if ctx.research_system is not None and ctx.study_id:
                 try:
                     card = lib.get(paper_id=paper_id) if hasattr(lib, "get") else {}
@@ -123,10 +131,19 @@ def module_tools(ctx):
                         module_ref = {"owner": registry.provider("literature.library"), "kind": "paper",
                                       "id": card.get("id") or out.get("paper_id") or paper_id}
                         read_span = None
-                        if focus_query.strip():
-                            read_span = {"focus_query": focus_query.strip(), "excerpt_chars": len(text)}
+                        spans = out.get("read_spans")
+                        if view in {"outline", "tables", "equations"}:
+                            read_span = {"view": view, "offset": max(0, int(offset or 0)), "excerpt_chars": len(text)}
+                        elif isinstance(spans, list) and spans:
+                            read_span = {"spans": spans, "excerpt_chars": len(text)}
+                            if focus_query.strip():
+                                read_span["focus_query"] = focus_query.strip()
+                            if section.strip():
+                                read_span["section"] = section.strip()
+                        elif focus_query.strip():
+                            read_span = {"focus_query": focus_query.strip(), "offset": max(0, int(offset or 0)), "excerpt_chars": len(text)}
                         else:
-                            start = max(0, offset)
+                            start = max(0, int(offset or 0))
                             read_span = {"start": start, "end": start + len(text)}
                         if read_span is not None and isinstance(out.get("total_chars"), int):
                             read_span["total_chars"] = out["total_chars"]
@@ -155,7 +172,7 @@ def module_tools(ctx):
             return out
 
         expose("read_library_paper", "Fetch/cache full text by paper name, title, or short ID; paginate or focus by query.", read_library_paper,
-               {"paper_id": string, "offset": {"type": "integer"}, "limit": {"type": "integer"}, "focus_query": string}, ["paper_id"])
+               {"paper_id": string, "offset": {"type": "integer"}, "limit": {"type": "integer"}, "focus_query": string, "section": string, "view": string}, ["paper_id"])
 
         def annotate_paper(paper_id, notes, tags=None):
             kwargs = {"paper_id": paper_id, "notes": notes}

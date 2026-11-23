@@ -50,7 +50,89 @@ def _http_get(
     raise last_exc
 
 
+def _clean_latex(raw_tex: str) -> str:
+    tex = " ".join(str(raw_tex or "").split()).strip()
+    if tex.startswith("$$") and tex.endswith("$$") and len(tex) > 4:
+        tex = tex[2:-2].strip()
+    elif tex.startswith("$") and tex.endswith("$") and len(tex) > 2:
+        tex = tex[1:-1].strip()
+    return tex
+
+
 def _strip_html(raw: str) -> str:
+    try:
+        from bs4 import BeautifulSoup  # type: ignore[import-not-found]
+    except Exception:
+        BeautifulSoup = None
+
+    if BeautifulSoup is not None:
+        soup = BeautifulSoup(raw, "html.parser")
+        for tag in soup.find_all(["script", "style", "noscript", "nav", "header", "footer", "aside", "form", "button", "svg", "dialog"]):
+            tag.decompose()
+        for selector in (
+            ".ltx_page_navbar",
+            ".ltx_page_footer",
+            ".ar5iv-footer",
+            "#header",
+            "#footer",
+            ".mobile-header",
+            ".desktop_header",
+            "[role='navigation']",
+            "[role='banner']",
+            "[role='contentinfo']",
+            ".ltx_ERROR",
+        ):
+            for el in soup.select(selector):
+                el.decompose()
+
+        root = soup
+        for candidate_sel in ("article", "main", ".ltx_page_content", ".ltx_document"):
+            cand = soup.select_one(candidate_sel)
+            if cand is not None and len(cand.get_text(" ", strip=True)) >= 300:
+                root = cand
+                break
+
+        placeholders: dict[str, str] = {}
+        for idx, math_el in enumerate(list(root.find_all("math"))):
+            tex = (math_el.get("alttext") or "").strip()
+            if not tex:
+                ann = math_el.find("annotation", attrs={"encoding": re.compile(r"x-tex|latex", re.I)})
+                if ann is not None:
+                    tex = ann.get_text(" ", strip=True)
+            tex = _clean_latex(tex)
+            if not tex:
+                continue
+            parent_classes = " ".join(
+                cls for p in math_el.parents if getattr(p, "get", None) for cls in (p.get("class") or [])
+            )
+            is_display = (
+                str(math_el.get("display") or "").lower() == "block"
+                or "ltx_equation" in parent_classes
+                or "ltx_eqn_table" in parent_classes
+            )
+            token = f"EVOLATEXPH{idx}END"
+            placeholders[token] = f"\n$$\n{tex}\n$$\n" if is_display else f"${tex}$"
+            math_el.replace_with(soup.new_string(f" {token} " if is_display else token))
+
+        for eq_tbl in list(root.select("table.ltx_equation, table.ltx_eqn_table, table.ltx_equationgroup")):
+            eq_text = " ".join(eq_tbl.get_text(" ", strip=True).split())
+            if eq_text:
+                p_tag = soup.new_tag("p")
+                p_tag.string = eq_text
+                eq_tbl.replace_with(p_tag)
+
+        html_str = str(root)
+        try:
+            from markdownify import markdownify
+
+            text = markdownify(html_str, heading_style="ATX")
+        except Exception:
+            text = root.get_text("\n", strip=True)
+        for token, latex_str in placeholders.items():
+            text = text.replace(token, latex_str)
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        return text.strip()
+
     try:
         from markdownify import markdownify
 
@@ -62,27 +144,146 @@ def _strip_html(raw: str) -> str:
         return re.sub(r"\s+", " ", cleaned).strip()
 
 
-def _extract_pdf_text(data: bytes) -> str:
-    """Extract page-indexed text from PDF bytes using pypdf or pymupdf if available."""
-    try:
-        from pypdf import PdfReader
+def _strip_repeated_headers_footers(pages_lines: list[list[str]]) -> list[list[str]]:
+    if len(pages_lines) < 3:
+        return pages_lines
+    from collections import Counter
 
-        reader = PdfReader(io.BytesIO(data))
-        pages = []
-        for idx, page in enumerate(reader.pages, start=1):
-            txt = (page.extract_text() or "").strip()
-            if txt:
-                pages.append(f"[Page {idx}]\n{txt}")
-        return "\n\n".join(pages)
-    except Exception:
-        pass
+    top_counts: Counter[str] = Counter()
+    bot_counts: Counter[str] = Counter()
+    for lines in pages_lines:
+        non_empty = [ln.strip() for ln in lines if ln.strip()]
+        if non_empty:
+            top_counts[non_empty[0]] += 1
+            if len(non_empty) > 1:
+                bot_counts[non_empty[-1]] += 1
+    threshold = max(2, len(pages_lines) // 2)
+    bad_tops = {ln for ln, c in top_counts.items() if c >= threshold and len(ln) <= 120}
+    bad_bots = {ln for ln, c in bot_counts.items() if c >= threshold and len(ln) <= 120}
+    cleaned_pages: list[list[str]] = []
+    for lines in pages_lines:
+        out = []
+        non_empty_indices = [i for i, ln in enumerate(lines) if ln.strip()]
+        first_idx = non_empty_indices[0] if non_empty_indices else -1
+        last_idx = non_empty_indices[-1] if non_empty_indices else -1
+        for i, ln in enumerate(lines):
+            s = ln.strip()
+            if i == first_idx and s in bad_tops:
+                continue
+            if i == last_idx and s in bad_bots:
+                continue
+            out.append(ln)
+        cleaned_pages.append(out)
+    return cleaned_pages
+
+
+def _format_markdown_table(rows: list[list[Any]]) -> str:
+    if not rows:
+        return ""
+    norm_rows = [[(" ".join(str(c or "").split())).replace("|", "\\|") for c in row] for row in rows if any(c is not None and str(c).strip() for c in row)]
+    if not norm_rows:
+        return ""
+    ncols = max(len(r) for r in norm_rows)
+    padded = [r + [""] * (ncols - len(r)) for r in norm_rows]
+    lines = [
+        "| " + " | ".join(padded[0]) + " |",
+        "| " + " | ".join(["---"] * ncols) + " |",
+    ]
+    for r in padded[1:]:
+        lines.append("| " + " | ".join(r) + " |")
+    return "\n".join(lines)
+
+
+def _sort_pdf_blocks_two_column(blocks: list[tuple[float, float, float, float, str]], page_width: float) -> list[str]:
+    if not blocks:
+        return []
+    mid = page_width * 0.5
+    left = [b for b in blocks if b[2] <= mid + page_width * 0.06]
+    right = [b for b in blocks if b[0] >= mid - page_width * 0.06 and b not in left]
+    spanning = [b for b in blocks if b not in left and b not in right]
+    if len(left) >= 2 and len(right) >= 2:
+        # Preserve top spanning blocks (e.g. title/abstract), then left col, then right col, then bottom spanning
+        left_top = min(b[1] for b in left)
+        top_span = sorted([b for b in spanning if b[3] <= left_top + 10], key=lambda b: (b[1], b[0]))
+        bot_span = sorted([b for b in spanning if b not in top_span], key=lambda b: (b[1], b[0]))
+        ordered = (
+            top_span
+            + sorted(left, key=lambda b: (b[1], b[0]))
+            + sorted(right, key=lambda b: (b[1], b[0]))
+            + bot_span
+        )
+    else:
+        ordered = sorted(blocks, key=lambda b: (b[1], b[0]))
+    return [b[4].strip() for b in ordered if b[4].strip()]
+
+
+def _extract_pdf_text(data: bytes) -> str:
+    """Extract page-indexed text (with tables and column order when supported) from PDF bytes."""
     try:
         import fitz  # type: ignore[import-not-found]
 
         doc = fitz.open(stream=data, filetype="pdf")
+        raw_pages: list[list[str]] = []
+        for page in doc:
+            table_texts: list[str] = []
+            table_rects: list[Any] = []
+            if hasattr(page, "find_tables"):
+                try:
+                    found = page.find_tables()
+                    for tbl in getattr(found, "tables", ()) or ():
+                        md_tbl = _format_markdown_table(tbl.extract())
+                        if md_tbl:
+                            table_texts.append(md_tbl)
+                            table_rects.append(tbl.bbox)
+                except Exception:
+                    pass
+            blocks_raw = page.get_text("blocks") or []
+            text_blocks: list[tuple[float, float, float, float, str]] = []
+            for blk in blocks_raw:
+                if len(blk) >= 7 and blk[6] != 0:
+                    continue
+                x0, y0, x1, y1, btxt = float(blk[0]), float(blk[1]), float(blk[2]), float(blk[3]), str(blk[4] or "")
+                if any(
+                    x0 >= r[0] - 4 and y0 >= r[1] - 4 and x1 <= r[2] + 4 and y1 <= r[3] + 4
+                    for r in table_rects
+                ):
+                    continue
+                if btxt.strip():
+                    text_blocks.append((x0, y0, x1, y1, btxt))
+            sorted_blocks = _sort_pdf_blocks_two_column(text_blocks, float(page.rect.width or 600.0))
+            combined = "\n\n".join(sorted_blocks + table_texts)
+            raw_pages.append(combined.splitlines())
+
+        cleaned_pages = _strip_repeated_headers_footers(raw_pages)
         pages = []
-        for idx, page in enumerate(doc, start=1):
-            txt = page.get_text("text").strip()
+        for idx, lines in enumerate(cleaned_pages, start=1):
+            txt = re.sub(r"(\w)-\n(\w)", r"\1\2", "\n".join(lines)).strip()
+            if txt:
+                pages.append(f"[Page {idx}]\n{txt}")
+        if pages:
+            return "\n\n".join(pages)
+    except Exception:
+        pass
+
+    try:
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(data))
+        raw_pages = []
+        for page in reader.pages:
+            txt = ""
+            try:
+                txt = (page.extract_text(extraction_mode="layout") or "").strip()
+            except TypeError:
+                txt = (page.extract_text() or "").strip()
+            except Exception:
+                txt = (page.extract_text() or "").strip()
+            raw_pages.append(txt.splitlines())
+        cleaned_pages = _strip_repeated_headers_footers(raw_pages)
+        pages = []
+        for idx, lines in enumerate(cleaned_pages, start=1):
+            txt = re.sub(r"(\w)-\n(\w)", r"\1\2", "\n".join(lines)).strip()
+            txt = re.sub(r"\n{3,}", "\n\n", txt)
             if txt:
                 pages.append(f"[Page {idx}]\n{txt}")
         return "\n\n".join(pages)
@@ -115,57 +316,344 @@ def _extract_arxiv_id(raw: str) -> str | None:
     return None
 
 
-def _select_focused_excerpt(full_text: str, focus_query: str, cap: int) -> tuple[str, str]:
-    """Return (excerpt, locator_summary) prioritizing paragraphs matching *focus_query*."""
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_TABLE_LINE_RE = re.compile(r"^\s*\|.*\|\s*$")
+
+
+def _split_semantic_blocks(full_text: str) -> list[dict[str, Any]]:
+    """Split markdown/text into blocks with exact character offsets, keeping tables and $$ blocks intact."""
+    blocks: list[dict[str, Any]] = []
+    lines = full_text.splitlines(keepends=True)
+    n = len(lines)
+    pos = 0
+    i = 0
+    current_section = ""
+
+    def _push(kind: str, start: int, end: int, buf: list[str], extra: dict[str, Any] | None = None) -> None:
+        raw_txt = "".join(buf)
+        stripped = raw_txt.strip()
+        if not stripped:
+            return
+        lead_ws = len(raw_txt) - len(raw_txt.lstrip())
+        trail_ws = len(raw_txt) - len(raw_txt.rstrip())
+        b_start = start + lead_ws
+        b_end = max(b_start, end - trail_ws)
+        rec: dict[str, Any] = {
+            "id": len(blocks) + 1,
+            "kind": kind,
+            "section": current_section,
+            "start": b_start,
+            "end": b_end,
+            "text": stripped,
+        }
+        if extra:
+            rec.update(extra)
+        blocks.append(rec)
+
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped:
+            pos += len(line)
+            i += 1
+            continue
+
+        # Heading block
+        hm = _HEADING_RE.match(stripped)
+        if hm:
+            current_section = hm.group(2).strip()
+            b_start = pos
+            pos += len(line)
+            i += 1
+            _push("heading", b_start, pos, [line], {"level": len(hm.group(1)), "title": current_section})
+            continue
+
+        # Display math block $$...$$
+        if stripped.startswith("$$"):
+            b_start = pos
+            buf = [line]
+            pos += len(line)
+            i += 1
+            if not (stripped.endswith("$$") and len(stripped) > 2):
+                while i < n:
+                    nxt = lines[i]
+                    buf.append(nxt)
+                    pos += len(nxt)
+                    i += 1
+                    if "$$" in nxt:
+                        break
+            _push("equation", b_start, pos, buf)
+            continue
+
+        # Markdown table block
+        if _TABLE_LINE_RE.match(line):
+            b_start = pos
+            buf = [line]
+            pos += len(line)
+            i += 1
+            while i < n and _TABLE_LINE_RE.match(lines[i]):
+                buf.append(lines[i])
+                pos += len(lines[i])
+                i += 1
+            _push("table", b_start, pos, buf)
+            continue
+
+        # Regular paragraph block (split on blank lines, stop before heading/table/$$)
+        b_start = pos
+        buf = [line]
+        pos += len(line)
+        i += 1
+        while i < n:
+            nxt = lines[i]
+            nxt_s = nxt.strip()
+            if not nxt_s or _HEADING_RE.match(nxt_s) or nxt_s.startswith("$$") or _TABLE_LINE_RE.match(nxt):
+                break
+            buf.append(nxt)
+            pos += len(nxt)
+            i += 1
+        _push("text", b_start, pos, buf)
+
+    return blocks
+
+
+def parse_document_structure(full_text: str) -> dict[str, Any]:
+    """Return sections, tables, and display equations extracted from *full_text*."""
+    blocks = _split_semantic_blocks(full_text)
+    sections: list[dict[str, Any]] = []
+    heading_indices = [idx for idx, b in enumerate(blocks) if b["kind"] == "heading"]
+    total_len = len(full_text)
+    for pos_idx, b_idx in enumerate(heading_indices):
+        hb = blocks[b_idx]
+        next_start = blocks[heading_indices[pos_idx + 1]]["start"] if pos_idx + 1 < len(heading_indices) else total_len
+        sections.append({
+            "title": hb.get("title") or hb["text"],
+            "level": hb.get("level", 1),
+            "start": hb["start"],
+            "end": next_start,
+            "chars": max(0, next_start - hb["start"]),
+        })
+
+    tables: list[dict[str, Any]] = []
+    for idx, b in enumerate(blocks):
+        if b["kind"] != "table":
+            continue
+        caption = ""
+        if idx > 0 and re.search(r"\btable\s+\d+", blocks[idx - 1]["text"], re.I):
+            caption = blocks[idx - 1]["text"][:200]
+        elif idx + 1 < len(blocks) and re.search(r"\btable\s+\d+", blocks[idx + 1]["text"], re.I):
+            caption = blocks[idx + 1]["text"][:200]
+        tables.append({
+            "index": len(tables) + 1,
+            "section": b["section"],
+            "caption": caption,
+            "start": b["start"],
+            "end": b["end"],
+            "text": b["text"],
+        })
+
+    equations: list[dict[str, Any]] = []
+    for b in blocks:
+        if b["kind"] != "equation":
+            continue
+        equations.append({
+            "index": len(equations) + 1,
+            "section": b["section"],
+            "start": b["start"],
+            "end": b["end"],
+            "text": b["text"],
+        })
+
+    return {"blocks": blocks, "sections": sections, "tables": tables, "equations": equations}
+
+
+def format_outline(full_text: str, *, max_chars: int = 8000) -> str:
+    struct = parse_document_structure(full_text)
+    lines = [f"# Document Outline (total_chars={len(full_text)})", "", "## Sections"]
+    if struct["sections"]:
+        for s in struct["sections"][:60]:
+            indent = "  " * max(0, int(s["level"]) - 1)
+            lines.append(f"{indent}- {s['title']} (chars {s['start']}–{s['end']}, {s['chars']} chars)")
+    else:
+        lines.append("- (no markdown headings detected)")
+    lines.extend(["", f"## Tables ({len(struct['tables'])})"])
+    for t in struct["tables"][:25]:
+        cap = f" — {t['caption']}" if t["caption"] else ""
+        lines.append(f"- Table #{t['index']} [{t['section'] or 'root'}] (chars {t['start']}–{t['end']}){cap}")
+    lines.extend(["", f"## Display Equations ({len(struct['equations'])})"])
+    for eq in struct["equations"][:30]:
+        preview = " ".join(eq["text"].split())[:100]
+        lines.append(f"- Eq #{eq['index']} [{eq['section'] or 'root'}] (chars {eq['start']}–{eq['end']}): {preview}")
+    out = "\n".join(lines)
+    return out[:max_chars]
+
+
+def _paginate_items(items: list[str], *, offset: int = 0, cap: int = 8000, empty_msg: str) -> tuple[str, int | None]:
+    if not items:
+        return empty_msg, None
+    start_idx = max(0, min(len(items), int(offset)))
+    chosen: list[str] = []
+    used = 0
+    next_idx: int | None = None
+    for idx in range(start_idx, len(items)):
+        chunk = items[idx]
+        if chosen and used + len(chunk) + 2 > cap:
+            next_idx = idx
+            break
+        chosen.append(chunk[:cap] if not chosen and len(chunk) > cap else chunk)
+        used += len(chosen[-1]) + 2
+    return "\n\n".join(chosen), next_idx
+
+
+def format_tables(full_text: str, *, offset: int = 0, cap: int = 8000) -> tuple[str, int | None]:
+    struct = parse_document_structure(full_text)
+    items = []
+    for t in struct["tables"]:
+        hdr = f"### Table #{t['index']} [{t['section'] or 'root'}] (chars {t['start']}–{t['end']})"
+        if t["caption"]:
+            hdr += f"\nCaption: {t['caption']}"
+        items.append(f"{hdr}\n\n{t['text']}")
+    return _paginate_items(items, offset=offset, cap=cap, empty_msg="No markdown tables detected in this paper.")
+
+
+def format_equations(full_text: str, *, offset: int = 0, cap: int = 8000) -> tuple[str, int | None]:
+    struct = parse_document_structure(full_text)
+    items = [
+        f"### Eq #{eq['index']} [{eq['section'] or 'root'}] (chars {eq['start']}–{eq['end']})\n{eq['text']}"
+        for eq in struct["equations"]
+    ]
+    return _paginate_items(items, offset=offset, cap=cap, empty_msg="No display equations detected in this paper.")
+
+
+def extract_section_text(
+    full_text: str,
+    section_query: str,
+    *,
+    offset: int = 0,
+    cap: int = 8000,
+) -> tuple[str, str, int | None, list[list[int]]]:
+    struct = parse_document_structure(full_text)
+    q = section_query.strip().lower()
+    matched = [s for s in struct["sections"] if q in s["title"].lower()]
+    if not matched:
+        return f"No section matching '{section_query}'.", "section not found", None, []
+    sec = matched[0]
+    sec_start, sec_end = sec["start"], sec["end"]
+    rel_off = max(0, int(offset))
+    slice_start = sec_start + rel_off if rel_off < (sec_end - sec_start) else sec_start
+    slice_end = min(sec_end, slice_start + cap)
+    next_off = (slice_end - sec_start) if slice_end < sec_end else None
+    return (
+        full_text[slice_start:slice_end],
+        f"section '{sec['title']}' (chars {slice_start}–{slice_end})",
+        next_off,
+        [[slice_start, slice_end]],
+    )
+
+
+def _select_focused_excerpt_with_spans(
+    full_text: str,
+    focus_query: str,
+    cap: int,
+    *,
+    offset: int = 0,
+) -> tuple[str, str, int | None, list[list[int]]]:
+    """Return (excerpt, locator_summary, next_offset, spans) prioritizing blocks matching *focus_query*."""
     cleaned = full_text.strip()
     if not cleaned:
-        return "", "empty"
+        return "", "empty", None, []
     if not focus_query.strip():
-        snippet = cleaned[:cap]
-        if len(cleaned) > cap:
-            snippet += f"\n\n... [truncated at {cap} chars; total {len(cleaned)} chars]"
-        return snippet, "beginning"
+        start = max(0, min(len(cleaned), int(offset)))
+        snippet = cleaned[start:start + cap]
+        end = start + len(snippet)
+        next_off = end if end < len(cleaned) else None
+        if next_off is not None:
+            snippet += f"\n\n... [truncated at {end} of {len(cleaned)} chars]"
+        return snippet, f"chars {start}–{end}", next_off, [[start, end]]
 
     common = {"a", "an", "and", "are", "by", "do", "does", "for", "how", "in", "is", "of", "on",
               "or", "the", "to", "use", "what", "when", "where", "which", "with"}
     terms = list(dict.fromkeys(t for t in re.split(r"\W+", focus_query.lower()) if len(t) >= 2 and t not in common))
-    chunks = [c.strip() for c in re.split(r"\n{2,}", cleaned) if c.strip()]
-    scored: list[tuple[int, int, str]] = []
-    for idx, chunk in enumerate(chunks):
-        low = chunk.lower()
+    blocks = _split_semantic_blocks(full_text)
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    for idx, blk in enumerate(blocks):
+        low = blk["text"].lower()
         counts = [low.count(t) for t in terms]
         score = sum(4 + min(count, 3) for count in counts if count)
         if score > 0:
-            scored.append((score, idx, chunk))
+            scored.append((score, idx, blk))
     scored.sort(key=lambda x: (-x[0], x[1]))
 
-    lead = cleaned[: min(3000, cap // 3)]
     if not scored:
-        snippet = cleaned[:cap]
-        if len(cleaned) > cap:
-            snippet += f"\n\n... [no exact keyword matches for '{focus_query}'; showing opening {cap} chars]"
-        return snippet, "beginning (no query hit)"
+        start = max(0, min(len(cleaned), int(offset)))
+        snippet = cleaned[start:start + cap]
+        end = start + len(snippet)
+        next_off = end if end < len(cleaned) else None
+        if next_off is not None:
+            snippet += f"\n\n... [no exact keyword matches for '{focus_query}'; showing chars {start}–{end}]"
+        return snippet, f"no query hit (chars {start}–{end})", next_off, [[start, end]]
 
-    parts = [f"## Opening Context\n{lead}", "## Focused Excerpts"]
+    # Support cursor pagination via offset (matches are indexed 0..N-1 when offset is small, or char cursor)
+    cursor = max(0, int(offset))
+    if cursor > 0 and cursor < len(scored):
+        remaining_hits = scored[cursor:]
+    elif cursor >= len(scored):
+        remaining_hits = [s for s in scored if s[2]["start"] >= cursor]
+        if not remaining_hits:
+            remaining_hits = scored
+    else:
+        remaining_hits = scored
+
+    parts: list[str] = []
+    spans: list[list[int]] = []
+    if cursor == 0:
+        lead_len = min(1500, cap // 4)
+        lead = cleaned[:lead_len]
+        parts.append(f"## Opening Context\n{lead}")
+        if lead_len > 0:
+            spans.append([0, lead_len])
+    parts.append("## Focused Excerpts")
     used_len = len("\n\n".join(parts))
     hit_locs: list[str] = []
-    for _, idx, chunk in scored[:12]:
+    returned_count = 0
+    for _, idx, blk in remaining_hits:
+        chunk = blk["text"]
         page_match = re.search(r"\[Page \d+\]", chunk)
-        loc = page_match.group(0) if page_match else f"chunk#{idx + 1}"
+        sec_tag = f" | {blk['section']}" if blk.get("section") else ""
+        loc = (page_match.group(0) if page_match else f"block#{blk['id']}") + sec_tag
         header = f"### Match ({loc})\n"
-        remaining = min(1600, cap - used_len - len(header) - 2)
+        # Keep tables and equations intact when possible
+        per_block_cap = 2600 if blk["kind"] in {"table", "equation"} else 1800
+        remaining = min(per_block_cap, cap - used_len - len(header) - 2)
         if remaining <= 0:
             break
-        low = chunk.lower()
-        # Center long passages on a match so the returned excerpt contains it.
-        target = max((t for t in terms if t in low), key=len, default="")
-        hit = low.find(target) if target else 0
-        start = max(0, hit - remaining // 4)
-        block = header + chunk[start:start + remaining]
+        if blk["kind"] in {"table", "equation"} and len(chunk) <= remaining:
+            piece = chunk
+            piece_start, piece_end = blk["start"], blk["end"]
+        else:
+            low = chunk.lower()
+            target = max((t for t in terms if t in low), key=len, default="")
+            hit = low.find(target) if target else 0
+            local_start = max(0, hit - remaining // 4)
+            piece = chunk[local_start:local_start + remaining]
+            piece_start = blk["start"] + local_start
+            piece_end = min(blk["end"], piece_start + len(piece))
+        block = header + piece
         parts.append(block)
         used_len += len(block) + 2
         hit_locs.append(loc)
-    return "\n\n".join(parts), ", ".join(hit_locs[:5]) or "matched chunks"
+        spans.append([piece_start, piece_end])
+        returned_count += 1
+
+    base_idx = cursor if (0 < cursor < len(scored)) else 0
+    next_cursor = base_idx + returned_count
+    next_off = next_cursor if next_cursor < len(scored) and returned_count > 0 else None
+    return "\n\n".join(parts), ", ".join(hit_locs[:5]) or "matched blocks", next_off, spans
+
+
+def _select_focused_excerpt(full_text: str, focus_query: str, cap: int) -> tuple[str, str]:
+    """Return (excerpt, locator_summary) prioritizing paragraphs matching *focus_query*."""
+    text, loc, _, _ = _select_focused_excerpt_with_spans(full_text, focus_query, cap, offset=0)
+    return text, loc
 
 
 def fetch_paper_content(

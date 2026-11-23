@@ -32,8 +32,18 @@ class ReadingIndex:
     @staticmethod
     def ranges(receipts):
         spans = [r["details"]["read_span"] for r in receipts]
+        intervals = []
+        for s in spans:
+            if isinstance(s.get("spans"), list):
+                for item in s["spans"]:
+                    if isinstance(item, (list, tuple)) and len(item) == 2:
+                        intervals.append((int(item[0]), int(item[1])))
+            elif "start" in s and "end" in s:
+                intervals.append((int(s["start"]), int(s["end"])))
         ranges = []
-        for start, end in sorted((s["start"], s["end"]) for s in spans if "start" in s):
+        for start, end in sorted(intervals):
+            if end <= start:
+                continue
             if ranges and start <= ranges[-1][1]:
                 ranges[-1][1] = max(ranges[-1][1], end)
             else:
@@ -63,6 +73,8 @@ class ReadingIndex:
         if total_chars is None:
             total_chars = next((s["total_chars"] for s in reversed(spans) if s.get("total_chars") is not None), None)
         ranges = self.ranges(receipts)
+        covered_chars = sum(b - a for a, b in ranges)
+        coverage = round(covered_chars / total_chars, 4) if total_chars else None
         first_gap = ranges[0][1] if ranges and ranges[0][0] == 0 else 0
         if not receipts:
             status = "unread"
@@ -75,6 +87,7 @@ class ReadingIndex:
         paper = next((r for r in reversed(records) if r["kind"] == "source" and document_reference(r) == reference), None)
         return {
             "document_ref": reference, "reading_status": status, "total_chars": total_chars,
+            "covered_chars": covered_chars, "coverage": coverage,
             **({"title": paper["text"][:200]} if paper else {}),
             "reading_depth": receipts[-1]["details"].get("reading_depth") if receipts else None,
             "read_ranges": ranges[:8], "read_range_count": len(ranges),
