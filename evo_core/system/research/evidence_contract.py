@@ -101,6 +101,7 @@ def delivery_issues(
             elif passed is False and (outcome == "supported" or key not in documented_failures):
                 issues.append(
                     f"Cited experiment {key} failed verification (checks_passed=False). "
-                    "Fix and re-verify with verify_experiment, or record its failure as a limitation."
+                    "Checkers should validate measurement integrity rather than scientific hypothesis truth; "
+                    "fix the measurement/checker and re-verify with verify_experiment, or record the failure in notebook."
                 )
     return issues

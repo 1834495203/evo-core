@@ -114,7 +114,8 @@ class ContextCompactorPlugin(BasePlugin):
             return
         content = str(last.get("content") or "")
         if ctx.research_system:
-            if len(content) > 4000:
+            cap = 12000 if tool_name in {"read_paper", "read_file", "read_evidence"} else 4000
+            if len(content) > cap:
                 reference = self._archive(ctx, content)
                 last["content"] = (f"{content[:1150]}\n…\n{content[-550:]}\n"
                                    f"Full output: {reference}. Read it with read_evidence.")
@@ -310,7 +311,7 @@ class ContextCompactorPlugin(BasePlugin):
         for i, message in enumerate(recent[1:], start=1):
             if i in fold_image_indices:
                 message["content"] = _fold_image_content(message.get("content"))
-            tool_inline_cap = 12000 if message.get("name") == "read_file" else 4000
+            tool_inline_cap = 12000 if message.get("name") in {"read_file", "read_paper", "read_evidence"} else 4000
             if message["role"] == "tool" and len(str(message.get("content") or "")) > tool_inline_cap:
                 content = message["content"]
                 message["content"] = f"{content[:1150]}\nFull output: {self._archive(ctx, content)}"

@@ -201,3 +201,48 @@ def test_pinned_working_memory_compaction_and_old_tools_removed(tmp_path: Path) 
     # Verify study phase advanced automatically out of intake
     snap = SqliteResearchStore(Path(cfg.run_dir) / "system/research.sqlite3").snapshot(result.study_id)
     assert snap["study"]["phase"] != "intake"
+
+
+def test_read_paper_accepts_bare_arxiv_id_and_compactor_preserves_long_reading_output(tmp_path: Path, monkeypatch) -> None:
+    from evo_core.system.research.literature import PluginLiteratureProvider
+
+    long_body = ("Section 3: MeanFlow interval factor (t1 - t0) is critical for multi-step sampling. " * 90).strip()
+    assert len(long_body) > 6000
+    seen_urls: list[str] = []
+
+    def fake_read(_self, url: str):
+        seen_urls.append(url)
+        return {
+            "content": long_body,
+            "excerpt": long_body[:200],
+            "reading_depth": "fulltext_read",
+            "locator": "section 3",
+        }
+
+    monkeypatch.setattr(PluginLiteratureProvider, "read", fake_read)
+
+    cfg = _cfg(tmp_path, run="arxiv_meta")
+    calls = 0
+    observed_len = 0
+
+    class ReaderModel:
+        api_key = "sk-offline-arxiv-reader"
+
+        def complete(self, messages, tools=None, **kwargs):
+            nonlocal calls, observed_len
+            calls += 1
+            if calls == 1:
+                return _resp(_tool("read_paper", reference="2505.13447", max_chars=7500))
+            if calls == 2:
+                tool_msg = next(m for m in reversed(messages) if m.get("role") == "tool" and m.get("name") == "read_paper")
+                assert "Full output: artifact:" not in tool_msg["content"]
+                payload = json.loads(tool_msg["content"])
+                observed_len = len(payload["text"])
+                return LLMResponse(f"Read arXiv 2505.13447 ({payload['source_id']}).", "")
+            return LLMResponse("Done.", "")
+
+    result = ResearchKernel(cfg, llm_client=ReaderModel()).run("Read arXiv paper 2505.13447.")
+    assert result.status == "completed", result.error
+    assert seen_urls == ["https://arxiv.org/abs/2505.13447"]
+    assert observed_len > 6000
+

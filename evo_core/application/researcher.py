@@ -45,10 +45,11 @@ Write measurements to outputs/metrics.json (or your declared `metrics_path`). No
 finished artifacts are synced back into your workspace under `results/<job_id>/`, the leading
 `outputs/` prefix is stripped (e.g., `results/<job_id>/metrics.json`, `results/<job_id>/stdout.log`).
 For large datasets or static binary assets (e.g., >2 MB files, pretrained weights, reference stats, or shared asset directories), register them with `register_experiment_dataset` and pass `datasets=[...]` to `run_experiment`.
+When heavy dependencies or package version conflicts arise (e.g., conflicting JAX/PyTorch/simulator stacks), create an isolated venv/conda environment with `execute`, register it via `register_environment` (inspect existing ones with `list_environments`), and reuse it across `execute`, `run_diagnostic`, and `run_experiment` via `env_name=<name>` instead of repeatedly mutating the base environment.
+If a requested benchmark, simulator, or dataset cannot run and you must fall back to a substitute, first record the fallback in `notebook(kind='goal')` and explicitly assess whether the substitute still preserves the necessary conditions of the research question (e.g., task complexity, multimodality, or physical constraints); if a core premise is lost, state that scope limitation honestly rather than over-generalizing.
 Every succeeded experiment cited in your final report MUST have a verification receipt: supply
 `check_entrypoint` when calling `run_experiment`, or run `verify_experiment` on the completed job.
-A checker can be a pytest file or a script writing outputs/checks.json with named checks and boolean
-passed values.
+A checker (pytest file or script writing `outputs/checks.json` with named boolean checks) MUST verify **measurement integrity only** (e.g., non-empty metrics, no NaN/Inf, protocol/data alignment, script ran without silent degeneration) — NEVER assert that a scientific hypothesis is true or that a proposed method outperforms a baseline inside a checker. A falsified hypothesis or negative result is valid scientific evidence and should pass integrity checks (`checks_passed=True`), with the hypothesis verdict recorded in `metrics.json` and `notebook(kind='hypothesis', status='refuted'|'supported'|'inconclusive')`.
 
 Use `notebook` as your living research working memory across four categories: `goal` (research objectives, plans, pivots), `hypothesis` (claims and falsification criteria), `experiment` (interpretations, findings, limitations, flaws), and `literature` (paper synthesis).
 Long conversations are compacted automatically, and older tool outputs and reasoning are archived; only what you keep in `notebook` stays pinned in your `<research_notebook>` working memory on every turn.
@@ -502,7 +503,10 @@ class ResearcherTools:
         ]
 
     def read_paper(self, reference, offset=None, max_chars=8000, focus_query="", section="", view="auto"):
-        reference = reference.removeprefix("paper:")
+        reference = str(reference or "").strip().removeprefix("paper:")
+        arxiv_match = re.fullmatch(r"(?:arxiv:)?(\d{4}\.\d{4,5}(?:v\d+)?)", reference, flags=re.IGNORECASE)
+        if arxiv_match:
+            reference = f"https://arxiv.org/abs/{arxiv_match.group(1)}"
         max_chars = min(max(1, max_chars), 8000)
         if reference.startswith(("note-", "https://", "http://")):
             for record in reversed(self.snapshot()["records"]):
@@ -721,10 +725,10 @@ class ResearcherTools:
         ranked = [(len(wanted & terms(r["text"])), r) for r in records]
         return [r for score, r in sorted(ranked, key=lambda item: item[0], reverse=True) if score]
 
-    def read_evidence(self, reference="", query="", scope="study", file_path="", limit=8, offset=None, max_chars=2000,
+    def read_evidence(self, reference="", query="", scope="study", file_path="", limit=8, offset=None, max_chars=4000,
                       view="auto"):
         limit = max(1, min(limit, 20))
-        max_chars = max(1, min(max_chars, 2400))
+        max_chars = max(1, min(max_chars, 8000))
         reference = str(reference or "").strip()
         if re.fullmatch(r"diag_[a-f0-9]{12}", reference):
             reference = f"diagnostic:{reference}"
@@ -1014,7 +1018,8 @@ class ResearcherTools:
             add("wait_for_evidence", "Wait for results of queued experiments or background diagnostics.",
                 self.wait_for_experiments, ("experiment.read",),
                 {"experiments": strings, "wait_seconds": integer})
-            add("verify_experiment", "Run an independent checker script (pytest or checks_json) against the frozen archive of a finished experiment.",
+            add("verify_experiment", "Run an independent integrity checker (pytest or checks_json) against the frozen archive of a finished experiment. "
+                "Checks should validate measurement/engineering integrity (non-empty valid metrics, no NaN/Inf, protocol alignment), NOT assert that a scientific hypothesis holds.",
                 self.verify_experiment, ("experiment.verify",),
                 {"job_id": string, "check_entrypoint": string, "checker": string,
                  "check_runner": {"enum": ["auto", "pytest", "checks_json"]},
