@@ -8,7 +8,7 @@ import shutil
 import sys
 from typing import Any
 
-from ..config import TargetConfig
+from ..config import TargetConfig, load_env_file_values, read_secret_file
 
 _TOOLCHAIN_BINARIES = (
     "gcc",
@@ -44,6 +44,7 @@ def coerce_target_config(raw: TargetConfig | dict[str, Any]) -> TargetConfig:
         user=str(data.get("user", "")),
         password=data.get("password"),
         password_env=data.get("password_env"),
+        password_file=data.get("password_file"),
         key_path=data.get("key_path"),
         remote_root=str(data.get("remote_root", "~/.evo_remote")),
         remote_python=str(data.get("remote_python", "python3")),
@@ -95,8 +96,13 @@ def has_ssh_targets(ctx_or_cfg: Any) -> bool:
 def resolve_target_password(ctx_or_cfg: Any, target_name: str, tcfg: TargetConfig) -> str | None:
     if tcfg.password:
         return str(tcfg.password)
+    if tcfg.password_file:
+        file_secret = read_secret_file(tcfg.password_file)
+        if file_secret:
+            return file_secret
     host = getattr(ctx_or_cfg, "host", None)
     provider = getattr(host, "secret_provider", None)
+    env_values = load_env_file_values()
     secret_key = f"EVO_TARGET_PASSWORD_{target_name.upper()}"
     for key in (tcfg.password_env, secret_key):
         if not key:
@@ -105,7 +111,7 @@ def resolve_target_password(ctx_or_cfg: Any, target_name: str, tcfg: TargetConfi
             val = provider(key)
             if val:
                 return str(val)
-        env_val = os.environ.get(key)
+        env_val = os.environ.get(key) or env_values.get(key)
         if env_val:
             return env_val
     return None

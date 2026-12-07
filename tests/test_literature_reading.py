@@ -14,7 +14,7 @@ from evo_core.application.reading import ReadingIndex
 from evo_core.config import CoreConfig
 from evo_core.engine import ResearchKernel
 from evo_core.llm import LLMResponse, ToolCallRequest
-from evo_core.plugins.literature import (
+from evo_core.system.research.literature_fetch import (
     _extract_pdf_text,
     _select_focused_excerpt_with_spans,
     _strip_html,
@@ -124,7 +124,6 @@ def test_read_paper_allows_8000_chars_tracks_focus_coverage_and_supports_views(t
         workspace=str(tmp_path / "ws"),
         run_dir=str(tmp_path / "run"),
     )
-    cfg.plugins.memory.enabled = False
     cfg.plugins.harness.enabled = True
     cfg.plugins.compactor.enabled = False
 

@@ -73,7 +73,7 @@ class ResearchKernel:
         from .runtime.host import Host
         from .runtime.models import ObservedModels
         from .system.storage.artifacts import ArtifactStore
-        from .modules.adapters import configure_host
+        from .modules.services import configure_host
         module_root = self.workspace / ".research_modules"
         self.host = Host(module_root, ArtifactStore(module_root / "host_artifacts"), emit=self._emit, workspace=self.workspace)
         configure_host(self.host, config)
@@ -248,8 +248,6 @@ class ResearchKernel:
             tools_list.extend(plugin.tools(ctx))
         registry: dict[str, ToolDef] = {}
         for t in tools_list:
-            from .modules.adapters import annotate_tool
-            t = annotate_tool(t, ctx.module_registry)
             if t.name in registry:
                 raise ValueError(f"Duplicate tool: {t.name}")
             registry[t.name] = t
@@ -258,12 +256,8 @@ class ResearchKernel:
 
             for t in module_tools(ctx):
                 if t.name in registry: raise ValueError(f"Duplicate tool: {t.name}")
-                registry[t.name] = annotate_tool(t, ctx.module_registry)
+                registry[t.name] = t
         ctx.tool_specs = registry
-        if ctx.module_registry is not None:
-            from .modules.adapters import bind_runtime_tools
-            bind_runtime_tools(ctx.module_registry, registry, lambda name, args, actor: self.execute_tool_with_hooks(
-                state, ctx, registry, name, args, actor=actor, return_result=True))
         return registry
 
     def execute_tool_with_hooks(
@@ -274,7 +268,6 @@ class ResearchKernel:
         from .runtime.contracts import Result
         from .runtime.host import call_scope, CURRENT_CALL
         from dataclasses import replace
-        from .modules.adapters import annotate_tool
         previous = ctx.actor
         ctx.actor = actor
         try:
@@ -285,7 +278,6 @@ class ResearchKernel:
                 if return_pair:
                     return result, text
                 return result if return_result else text
-            annotate_tool(tool, ctx.module_registry)
             with call_scope(replace(parent_identity or CURRENT_CALL.get() or self.host.identity, actor_id=actor)):
                 result, text = invoke_tool(self.host, tool, arguments, lambda: self._execute_tool_with_hooks(
                     state, ctx, tool_registry, tool_name, arguments, call_num=call_num, actor=actor,
@@ -465,7 +457,7 @@ class ResearchKernel:
         for plugin in self.plugins:
             plugin.before_run(state, ctx)
         if ctx.module_registry is None and self.config.modules:
-            from .modules.registry import build_modules
+            from .modules.services import build_modules
 
             ctx.module_registry = build_modules(
                 self.workspace / ".research_modules",
@@ -495,14 +487,15 @@ class ResearchKernel:
         researcher = None
         receipts = None
         if ctx.study_id and ctx.research_system and self.modules:
-            from .application.researcher import ResearcherTools, SINGLE_AGENT_PROMPT
+            from .application.researcher import ResearcherTools
+            from .prompts import load_prompt
             from .runtime.checkpoint import ToolReceipts
 
             researcher = ResearcherTools(ctx, self, tool_registry)
             receipts = ToolReceipts(self.run_dir, state.run_id, self._secrets())
             model_tools = {t.name: t for t in researcher.tools()}
             ctx.tool_specs = {**tool_registry, **model_tools}
-            system_prompt = SINGLE_AGENT_PROMPT
+            system_prompt = load_prompt("single_agent", prompts_dir=self.config.prompts_dir)
             if rubric:
                 system_prompt += "\n\nAdditional research and delivery requirements:\n" + rubric
         else:
@@ -514,7 +507,9 @@ class ResearchKernel:
                     plugin_sections.append(sec)
             if self.modules is not None:
                 plugin_sections.extend(self.modules.system_prompt_sections(state, ctx))
-            system_prompt = assemble_system_prompt(plugin_sections, rubric=rubric)
+            system_prompt = assemble_system_prompt(
+                plugin_sections, rubric=rubric, prompts_dir=self.config.prompts_dir
+            )
         tool_schemas = [t.openai_schema() for t in model_tools.values() if self.host.policy.permits("main", t.permissions)]
         if researcher:
             state.metadata["tool_schema_tokens"] = int(len(json.dumps(tool_schemas, ensure_ascii=False)) / 3.5)

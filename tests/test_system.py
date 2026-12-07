@@ -320,7 +320,7 @@ def test_failed_experiments_do_not_count_toward_budget(tmp_path):
     from evo_core.config import load_config
     from evo_core.system.bootstrap import build_system as _build
     from evo_core.runtime.host import Host
-    from evo_core.modules.adapters import configure_host
+    from evo_core.modules.services import configure_host
     from evo_core.system.storage.artifacts import ArtifactStore
     from evo_core.application.execution import authorization_scope
 

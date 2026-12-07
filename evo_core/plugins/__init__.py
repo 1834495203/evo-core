@@ -1,4 +1,4 @@
-"""Pluggable module registry for evo-core."""
+"""Core lifecycle plugins for evo-core."""
 
 from __future__ import annotations
 
@@ -7,10 +7,7 @@ from ..protocol import ResearchPlugin
 from .budget import BudgetPlugin
 from .compactor import ContextCompactorPlugin
 from .harness import ResearchHarnessPlugin
-from .literature import LiteratureSearchPlugin
-from .memory import MemoryPlugin
 from .sanity_gate import SanityGatePlugin
-from .skills import SkillsPlugin
 
 
 def load_plugins(config: CoreConfig) -> list[ResearchPlugin]:
@@ -18,10 +15,7 @@ def load_plugins(config: CoreConfig) -> list[ResearchPlugin]:
     return [
         BudgetPlugin(),
         ContextCompactorPlugin(),
-        LiteratureSearchPlugin(),
         ResearchHarnessPlugin(),
-        SkillsPlugin(),
-        MemoryPlugin(),
         SanityGatePlugin(),
     ]
 
@@ -29,10 +23,7 @@ def load_plugins(config: CoreConfig) -> list[ResearchPlugin]:
 __all__ = [
     "BudgetPlugin",
     "ContextCompactorPlugin",
-    "LiteratureSearchPlugin",
-    "MemoryPlugin",
     "ResearchHarnessPlugin",
     "SanityGatePlugin",
-    "SkillsPlugin",
     "load_plugins",
 ]

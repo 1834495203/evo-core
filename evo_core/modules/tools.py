@@ -7,7 +7,7 @@ from ..system.domain import ExperimentSpec
 
 
 def _call_supported(fn, /, **kwargs):
-    from .adapters import call_supported
+    from .services import call_supported
     return call_supported(fn, **kwargs)
 
 
@@ -246,37 +246,6 @@ def module_tools(ctx):
             expose("annotate_experiment", "Write an experiment description, finding, limitation, or flaw/exclusion note directly onto an experiment record.", annotate_experiment,
                    {"job_id": {"type": "string", "description": "Experiment name or ID in the current study."}, "note": string, "kind": string}, ["job_id", "note"])
 
-    from ..application.contracts import TOOL_CAPABILITIES
-    tools.extend(registry.native_tools(reserved=TOOL_CAPABILITIES))
-    from ..runtime.contracts import TaskRef
-    for tool_name, operation in (("get_module_task", "get"), ("get_module_result", "result"), ("cancel_module_task", "cancel")):
-        def task_call(owner, task_id, operation=operation):
-            return registry.task(TaskRef(owner, task_id), operation)
-        tools.append(ToolDef(tool_name, "Query or cancel a task owned by a module; unsupported operations return an explicit error.",
-                             {"type": "object", "properties": {"owner": string, "task_id": string},
-                              "required": ["owner", "task_id"], "additionalProperties": False}, task_call,
-                             permissions=("tasks.cancel" if operation == "cancel" else "tasks.read",), wire_result=True))
-    from ..runtime.contracts import ObjectRef
-    def resolve_ref(owner, kind, object_id):
-        return registry.resolve(ObjectRef(kind, owner, object_id))
-    tools.append(ToolDef("resolve_module_ref", "Resolve an owner-qualified object reference without knowing its backend.",
-                         {"type": "object", "properties": {"owner": string, "kind": string, "object_id": string},
-                          "required": ["owner", "kind", "object_id"], "additionalProperties": False}, resolve_ref,
-                         permissions=("objects.read",), wire_result=True))
-    def query_trace(after=0, limit=50, actor="", run_id=""):
-        return registry.invoke("observability.trace", "query", {"after": after, "limit": limit, "actor": actor, "run_id": run_id})
-    tools.append(ToolDef("query_runtime_trace", "Read model/tool trace events with parent IDs and input/output references.",
-        {"type": "object", "properties": {"after": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 500},
-                                         "actor": string, "run_id": string}, "additionalProperties": False},
-        query_trace, permissions=("trace.read",), wire_result=True))
-
-    for item in registry.describe():
-        if registry.is_native(item["name"]):
-            continue
-        module = registry.get(item["name"])
-        contribute = getattr(module, "tools", None)
-        if contribute:
-            tools.extend(contribute(ctx))
     names = [t.name for t in tools]
     if len(names) != len(set(names)):
         raise ValueError("Modules contributed duplicate tool names")

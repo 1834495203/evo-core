@@ -1,0 +1,78 @@
+# EvoCore configuration for the remote Linux GPU run (AutoDL 4090D).
+# Same as config.default.yaml, with the POSIX venv Scripts dir.
+# Set max_calls: null and max_wall_seconds: null for unbounded autonomous runs.
+
+model: deepseek-flash
+researcher_tools: single
+vision: false
+default_target: local
+targets: {}
+auxiliary_model: null          # defaults to model when null
+base_url: null                 # falls back to OPENAI_BASE_URL / .env
+api_key: null                  # falls back to OPENAI_API_KEY / .env
+thinking: enabled              # enabled | disabled | provider_default
+reasoning_effort: medium       # low | medium | high (used when thinking=enabled)
+temperature: 0.2
+max_output_tokens: 24000
+request_timeout: 600.0
+max_retries: 4
+
+workspace: ./workspace
+strict_roles: true             # host enforces permissions across all tool entry points
+role_permissions: {}           # optional explicit grants per researcher/coder/qa role
+modules:
+  literature: {enabled: true, contract: native, factory: evo_core.modules.native:literature_factory}
+  notebook: {enabled: true, contract: native, factory: evo_core.modules.native:notebook_factory}
+  experiments: {enabled: true, contract: native, factory: evo_core.modules.native:experiments_factory}
+  context: {enabled: true, contract: native, factory: evo_core.modules.native:context_factory}
+  tracing: {enabled: true, contract: native, factory: evo_core.modules.native:tracing_factory}
+run_dir: ./run_meta
+science_python: .venv/bin      # remote Linux venv
+dangerous_mode: false
+max_output_chars: 48000
+
+plugins:
+  budget:
+    enabled: true
+    max_calls: null            # null = unlimited turns
+    max_wall_seconds: null     # null = unlimited wall time
+    soft_converge_ratio: 0.75
+    hard_report_ratio: 0.90
+
+  compactor:
+    enabled: true
+    context_limit_tokens: 1000000  # deepseek-flash 1M context
+    trigger_ratio: 0.80            # summarize at 80% of the window
+    edit_ratio: 0.65
+    keep_recent_messages: 28       # doubled sliding window
+    keep_recent_tools: 24          # doubled tool-call window
+    min_clear_tokens: 16000
+    max_tool_result_chars: 24000
+    keep_recent_images: 4
+
+  literature:
+    enabled: false            # project literature module supplies find/add/list/read tools
+    providers: [arxiv, openalex, github, semantic_scholar, webpage]
+    timeout: 25.0
+
+  harness:
+    enabled: true
+    max_experiments: null
+    max_parallel_workers: 1
+    executor: local
+    max_archive_bytes: 40000000
+    mlflow_tracking_uri: null
+
+  sanity_gate:
+    enabled: true
+    check_python_syntax: true
+    enforce_test_before_sweep: true
+
+  memory:
+    enabled: true
+    mode: lightweight          # off | lightweight | full
+    memory_dir: null           # defaults to <run_dir>/memory
+
+  skills:
+    enabled: false             # opt-in skill directories
+    dirs: []

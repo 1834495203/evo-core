@@ -75,7 +75,13 @@ def discover_git_bash() -> Path | None:
     candidates: list[Path] = []
     git_exe = shutil.which("git")
     if git_exe:
-        candidates.append(Path(git_exe).resolve().parents[1] / "bin" / "bash.exe")
+        git_path = Path(git_exe).resolve()
+        # git.exe lives in <root>/cmd or <root>/mingw64/bin depending on the installer layout.
+        for parent in list(git_path.parents)[1:3]:
+            candidates.append(parent / "bin" / "bash.exe")
+    bash_exe = shutil.which("bash")
+    if bash_exe:
+        candidates.append(Path(bash_exe).resolve())
     candidates.extend(
         [
             Path("C:/Program Files/Git/bin/bash.exe"),

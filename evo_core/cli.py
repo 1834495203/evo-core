@@ -14,7 +14,6 @@ from .engine import ResearchKernel
 from .llm import ChatClient
 from .system.bootstrap import ResearchSystem, build_system
 from .system.interaction.qa import CompanionQAAgent
-from .system.observability.server import ResearchDashboardServer
 
 console = Console()
 
@@ -140,8 +139,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
         console.print("[red]Error: provide --prompt, --prompt-file, or --topic-file + --topic-id[/red]")
         return 2
 
-    dash_holder: list[ResearchDashboardServer] = []
-
     def on_event(evt: dict) -> None:
         kind = evt.get("event")
         if kind == "run_start":
@@ -149,32 +146,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 f"[cyan]Run {evt['run_id']}[/cyan] model={evt['model']} "
                 f"plugins={evt['plugins']} sys_chars={evt['system_prompt_chars']}"
             )
-            dash_port = getattr(args, "dashboard_port", None)
-            if dash_port is not None and dash_port >= 0 and evt.get("study_id"):
-                try:
-                    sys_obj = build_system(Path(cfg.run_dir).resolve() / "system")
-                    qa = CompanionQAAgent(
-                        sys_obj.queries,
-                        sys_obj.events,
-                        sys_obj.artifacts,
-                        Path(cfg.workspace).resolve(),
-                        llm_client=kernel.llm,
-                        model=cfg.effective_aux_model(),
-                    )
-                    srv = ResearchDashboardServer(
-                        study_id=evt["study_id"],
-                        queries=sys_obj.queries,
-                        inbox=sys_obj.inbox,
-                        events=sys_obj.events,
-                        qa_agent=qa,
-                        run_dir=Path(cfg.run_dir).resolve(),
-                        port=dash_port,
-                    )
-                    host, port = srv.start_background()
-                    dash_holder.append(srv)
-                    console.print(f"[cyan]Dashboard[/cyan] http://{host}:{port}/ (study={evt['study_id']})")
-                except Exception as exc:
-                    console.print(f"[yellow]Dashboard failed to start: {exc}[/yellow]")
         elif kind == "model_end":
             console.print(
                 f"  [dim]call {evt['call']}[/dim] tools={evt['tools']} "
@@ -200,11 +171,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             )
 
     kernel = ResearchKernel(cfg, on_event=on_event)
-    try:
-        result = kernel.run(prompt, rubric=args.rubric, resume=args.resume)
-    finally:
-        for srv in dash_holder:
-            srv.stop()
+    result = kernel.run(prompt, rubric=args.rubric, resume=args.resume)
     console.print(
         json.dumps(
             {
@@ -294,52 +261,11 @@ def _cmd_steer(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_dashboard(args: argparse.Namespace) -> int:
-    system, study_id, actual_run_dir, workspace = _load_system_from_run_dir(Path(args.run_dir))
-    if args.workspace:
-        workspace = Path(args.workspace).resolve()
-    llm_client = None
-    model_name = None
-    if not args.no_llm:
-        try:
-            cfg = load_config(args.config)
-            api_key, base_url = cfg.resolved_api_credentials()
-            model_name = cfg.effective_aux_model()
-            llm_client = ChatClient(
-                api_key=api_key,
-                base_url=base_url,
-                default_model=model_name,
-                thinking="disabled",
-                timeout=60.0,
-            )
-        except Exception:
-            llm_client = None
-    qa = CompanionQAAgent(
-        system.queries,
-        system.events,
-        system.artifacts,
-        workspace,
-        llm_client=llm_client,
-        model=model_name,
-    )
-    srv = ResearchDashboardServer(
-        study_id=study_id,
-        queries=system.queries,
-        inbox=system.inbox,
-        events=system.events,
-        qa_agent=qa,
-        run_dir=actual_run_dir,
-        host=args.host,
-        port=args.port,
-    )
-    host, port = srv.start_background()
-    console.print(f"[cyan]Dashboard serving[/cyan] http://{host}:{port}/ (study={study_id}). Ctrl+C to stop.")
-    try:
-        while True:
-            import time
-            time.sleep(1.0)
-    except KeyboardInterrupt:
-        srv.stop()
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    import asyncio
+    from .mcp_server import serve
+
+    asyncio.run(serve(default_config=args.config))
     return 0
 
 
@@ -365,7 +291,6 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--rubric", help="Optional research and delivery requirements (no automatic reviewer)")
     p_run.add_argument("--resume", action="store_true", help="Resume saved run state")
     p_run.add_argument("--disable-plugin", action="append", default=[], help="Plugin name to disable")
-    p_run.add_argument("--dashboard-port", type=int, default=None, help="Serve live HTTP dashboard during run")
     p_run.set_defaults(func=_cmd_run)
 
     p_ins = sub.add_parser("inspect", help="Inspect a run summary")
@@ -391,14 +316,9 @@ def main(argv: list[str] | None = None) -> int:
     p_steer.add_argument("--text", default="", help="Instruction or suggestion text")
     p_steer.set_defaults(func=_cmd_steer)
 
-    p_dash = sub.add_parser("dashboard", help="Launch live web observability & Q&A dashboard")
-    p_dash.add_argument("run_dir", help="Path to run_meta or system root directory")
-    p_dash.add_argument("--host", default="127.0.0.1")
-    p_dash.add_argument("--port", type=int, default=8765)
-    p_dash.add_argument("--config", help="Optional YAML config for Q&A model")
-    p_dash.add_argument("--workspace", help="Optional workspace path")
-    p_dash.add_argument("--no-llm", action="store_true", help="Use structured Q&A responses without calling LLM")
-    p_dash.set_defaults(func=_cmd_dashboard)
+    p_mcp = sub.add_parser("mcp", help="Run the EvoCore Operator MCP Server over stdio (start_run, status, ask, steer)")
+    p_mcp.add_argument("--config", help="Optional default YAML config path")
+    p_mcp.set_defaults(func=_cmd_mcp)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

@@ -112,10 +112,29 @@ class ResearchHarnessPlugin(BasePlugin):
             state.metadata["execution_environment_summary"] = format_environment_summary(ctx, env_info)
 
         ssh_mgr = get_ssh_manager(ctx)
-        _, configured_t = configured_targets(ctx)
+        default_target, configured_t = configured_targets(ctx)
+        existing_env_names = {
+            str(e.get("name") or "")
+            for e in (system.environments.list() if system.environments is not None else ())
+        }
         for tname, tcfg in configured_t.items():
             if tcfg.kind != "ssh":
                 continue
+            if system.environments is not None and tcfg.remote_python:
+                env_name = f"{tname}_default"
+                if env_name not in existing_env_names:
+                    try:
+                        system.environments.register(
+                            name=env_name,
+                            python=tcfg.remote_python,
+                            env=dict(tcfg.env or {}),
+                            description=tcfg.description or f"Pre-configured Python environment for SSH target '{tname}'",
+                            target=tname,
+                            is_default=(tname == default_target),
+                        )
+                        existing_env_names.add(env_name)
+                    except Exception:
+                        pass
             for ds_name, rpath in (tcfg.datasets or {}).items():
                 try:
                     probed = ssh_mgr.probe_remote_dataset(tname, rpath) if ssh_mgr is not None else {}

@@ -12,6 +12,8 @@ build/
 # Environments & secrets
 .env
 .env.*
+pwd.key
+*.pwd
 .venv/
 venv/
 .module_envs/

@@ -328,32 +328,32 @@ class LocalLiterature:
         base_loc = str(details.get("locator") or "").strip()
 
         if view == "outline":
-            from ..plugins.literature import format_outline
+            from ..system.research.literature_fetch import format_outline
             outline_txt = format_outline(content, max_chars=cap)
             return {"paper_id": paper_id, "text": outline_txt, "total_chars": len(content),
                     "next_offset": None, "locator": f"{base_loc} | outline".strip(" |")}
 
         if view == "tables":
-            from ..plugins.literature import format_tables
+            from ..system.research.literature_fetch import format_tables
             tbl_txt, next_off = format_tables(content, offset=start, cap=cap)
             return {"paper_id": paper_id, "text": tbl_txt, "total_chars": len(content),
                     "next_offset": next_off, "locator": f"{base_loc} | tables".strip(" |")}
 
         if view == "equations":
-            from ..plugins.literature import format_equations
+            from ..system.research.literature_fetch import format_equations
             eq_txt, next_off = format_equations(content, offset=start, cap=cap)
             return {"paper_id": paper_id, "text": eq_txt, "total_chars": len(content),
                     "next_offset": next_off, "locator": f"{base_loc} | equations".strip(" |")}
 
         if section and str(section).strip():
-            from ..plugins.literature import extract_section_text
+            from ..system.research.literature_fetch import extract_section_text
             sec_txt, sec_loc, next_off, spans = extract_section_text(content, str(section), offset=start, cap=cap)
             locator = f"{base_loc} | {sec_loc}".strip(" |")
             return {"paper_id": paper_id, "text": sec_txt, "total_chars": len(content),
                     "next_offset": next_off, "locator": locator, "read_spans": spans}
 
         if focus_query and str(focus_query).strip():
-            from ..plugins.literature import _select_focused_excerpt_with_spans
+            from ..system.research.literature_fetch import _select_focused_excerpt_with_spans
             excerpt, focus_loc, next_off, spans = _select_focused_excerpt_with_spans(
                 content, str(focus_query), cap, offset=start
             )
@@ -726,12 +726,8 @@ class LocalExperiments:
                 targets=self.targets,
             )
         kwargs = {"max_archive_bytes": cap}
-        if executor == "docker":
-            from ..system.experiments.docker_worker import DockerExperimentWorker
-            kwargs["worker_factory"] = lambda wid: DockerExperimentWorker(s.store, s.artifacts,
-                s.root / "executions", wid, python_executable=python_executable)
-        elif executor != "local":
-            raise ValueError("Unsupported executor")
+        if executor != "local":
+            raise ValueError(f"Unsupported executor: {executor}")
         return ParallelWorkerPool(s.store, s.artifacts, s.root / "executions", max_workers=max_workers,
                                   python_executable=python_executable, **kwargs)
 

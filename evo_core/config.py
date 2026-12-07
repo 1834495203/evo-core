@@ -42,6 +42,7 @@ class TargetConfig:
     user: str = ""
     password: str | None = None
     password_env: str | None = None
+    password_file: str | None = None
     key_path: str | None = None
     remote_root: str = "~/.evo_remote"
     remote_python: str = "python3"
@@ -55,21 +56,12 @@ class TargetConfig:
 
 
 @dataclass
-class LiteraturePluginConfig:
-    enabled: bool = True
-    providers: list[str] = field(
-        default_factory=lambda: ["arxiv", "openalex", "github", "semantic_scholar", "webpage"]
-    )
-    timeout: float = 25.0
-
-
-@dataclass
 class HarnessPluginConfig:
     enabled: bool = True
     max_experiments: int | None = None
     max_parallel_workers: int = 2
     experiments_between_reviews: int = 3
-    executor: str = "local"  # local | docker | ssh
+    executor: str = "local"  # local | ssh
     max_archive_bytes: int = 40_000_000
     mlflow_tracking_uri: str | None = None
     require_verification: bool = False
@@ -83,27 +75,11 @@ class SanityGatePluginConfig:
 
 
 @dataclass
-class MemoryPluginConfig:
-    enabled: bool = True
-    mode: str = "lightweight"  # off | lightweight | full
-    memory_dir: str | None = None
-
-
-@dataclass
-class SkillsPluginConfig:
-    enabled: bool = False
-    dirs: list[str] = field(default_factory=list)
-
-
-@dataclass
 class PluginsConfig:
     budget: BudgetPluginConfig = field(default_factory=BudgetPluginConfig)
     compactor: CompactorPluginConfig = field(default_factory=CompactorPluginConfig)
-    literature: LiteraturePluginConfig = field(default_factory=LiteraturePluginConfig)
     harness: HarnessPluginConfig = field(default_factory=HarnessPluginConfig)
     sanity_gate: SanityGatePluginConfig = field(default_factory=SanityGatePluginConfig)
-    memory: MemoryPluginConfig = field(default_factory=MemoryPluginConfig)
-    skills: SkillsPluginConfig = field(default_factory=SkillsPluginConfig)
 
 
 @dataclass
@@ -127,6 +103,7 @@ class CoreConfig:
 
     workspace: str = "./workspace"
     run_dir: str = "./run_meta"
+    prompts_dir: str | None = None
     science_python: str | None = None
     dangerous_mode: bool = False
     max_output_chars: int = 24_000
@@ -143,27 +120,26 @@ class CoreConfig:
             secrets.append(str(extra_secret))
         if self.api_key:
             secrets.append(str(self.api_key))
+        env_values = load_env_file_values()
         for tcfg in self.targets.values():
             pwd = tcfg.password if isinstance(tcfg, TargetConfig) else (tcfg or {}).get("password")
             pwd_env = tcfg.password_env if isinstance(tcfg, TargetConfig) else (tcfg or {}).get("password_env")
+            pwd_file = tcfg.password_file if isinstance(tcfg, TargetConfig) else (tcfg or {}).get("password_file")
             if pwd:
                 secrets.append(str(pwd))
-            if pwd_env and os.environ.get(pwd_env):
-                secrets.append(os.environ[pwd_env])
+            if pwd_file:
+                file_secret = read_secret_file(str(pwd_file))
+                if file_secret:
+                    secrets.append(file_secret)
+            if pwd_env:
+                val = os.environ.get(pwd_env) or env_values.get(pwd_env)
+                if val:
+                    secrets.append(val)
         return list(dict.fromkeys(s for s in secrets if s))
 
     def resolved_api_credentials(self, env_file: Path | None = None) -> tuple[str, str]:
         """Resolve (api_key, base_url) from config, environment, or .env without mutating env."""
-        env_values: dict[str, str] = {}
-        candidates = [env_file] if env_file else [
-            Path.cwd() / ".env",
-            Path(__file__).resolve().parents[2] / ".env",
-        ]
-        for candidate in candidates:
-            if candidate and candidate.is_file():
-                raw = dotenv_values(candidate, encoding="utf-8-sig")
-                env_values = {k: v for k, v in raw.items() if v is not None}
-                break
+        env_values = load_env_file_values(env_file)
 
         api_key = (
             self.api_key
@@ -189,6 +165,37 @@ class CoreConfig:
 
     def effective_aux_model(self) -> str:
         return self.auxiliary_model or self.model
+
+
+def load_env_file_values(env_file: Path | None = None) -> dict[str, str]:
+    """Load key/value pairs from the first available .env file without mutating os.environ."""
+    candidates = [env_file] if env_file else [
+        Path.cwd() / ".env",
+        Path(__file__).resolve().parents[1] / ".env",
+    ]
+    for candidate in candidates:
+        if candidate and candidate.is_file():
+            raw = dotenv_values(candidate, encoding="utf-8-sig")
+            return {str(k): str(v) for k, v in raw.items() if v is not None}
+    return {}
+
+
+def read_secret_file(raw_path: str | None) -> str | None:
+    """Read a trimmed secret from a file path (resolved against cwd or package root)."""
+    text = str(raw_path or "").strip()
+    if not text:
+        return None
+    cand = Path(text).expanduser()
+    search = [cand] if cand.is_absolute() else [
+        Path.cwd() / cand,
+        Path(__file__).resolve().parents[1] / cand,
+    ]
+    for path in search:
+        if path.is_file():
+            val = path.read_text(encoding="utf-8-sig").strip()
+            if val:
+                return val
+    return None
 
 
 def _merge_dataclass(instance: Any, updates: dict[str, Any]) -> Any:

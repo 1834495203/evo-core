@@ -51,7 +51,7 @@ class ResearchProjections:
                 if target == "ledger":
                     snapshot = ctx.research_system.queries.snapshot(ctx.study_id)
                     if not any(r["details"].get("projection_key") == key for r in snapshot["records"]):
-                        from ..modules.adapters import ledger_refs
+                        from ..modules.services import ledger_refs
                         refs = ledger_refs(ctx.research_system, ctx.study_id, payload.get("refs", []))
                         ctx.research_system.notebook.record(ctx.study_id, payload["kind"], payload["text"],
                             refs, {**payload.get("details", {}), "projection_key": key},
@@ -86,7 +86,8 @@ class ResearchProjections:
 def projections(ctx):
     registry = ctx.module_registry
     if not hasattr(registry, "_research_projections"):
-        registry._research_projections = ResearchProjections(registry.context.root / "core")
+        base_root = getattr(registry, "root", None) or getattr(getattr(registry, "context", None), "root", ctx.run_dir)
+        registry._research_projections = ResearchProjections(Path(base_root) / "core")
     return registry._research_projections
 
 

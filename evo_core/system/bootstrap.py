@@ -73,22 +73,6 @@ class ResearchSystem:
             return self.harness.worker_pool(max_workers, executor=executor,
                                                               python_executable=python_executable)
         extra = {"max_archive_bytes": max_archive_bytes} if max_archive_bytes is not None else {}
-        if executor == "docker":
-            from .experiments.docker_worker import DockerExperimentWorker
-
-            return ParallelWorkerPool(
-                self.store,
-                self.artifacts,
-                self.root / "executions",
-                max_workers=max_workers,
-                worker_factory=lambda wid: DockerExperimentWorker(
-                    self.store,
-                    self.artifacts,
-                    self.root / "executions",
-                    wid,
-                    python_executable=python_executable,
-                ),
-            )
         return ParallelWorkerPool(
             self.store,
             self.artifacts,
@@ -140,16 +124,11 @@ def build_system(
         tracker,
         environments=environments,
     )
-    from ..modules.registry import build_modules
+    from ..modules.services import build_modules
     modules = build_modules(module_root or root / "modules", system, module_specs, host=host)
     object.__setattr__(system, "modules", modules)
     if modules.has_capability("experiment.execution"):
-        if modules.is_native_capability("experiment.execution"):
-            from ..application.experiments import ExperimentGateway
-            execution = ExperimentGateway(modules, store, artifacts)
-        else:
-            execution = modules.service("experiment.execution")
-        object.__setattr__(system, "harness", execution)
+        object.__setattr__(system, "harness", modules.service("experiment.execution"))
         system.coordinator.harness = system.harness
     if modules.has_capability("observability.trace"):
         object.__setattr__(system, "tracker", modules.service("observability.trace", actor="host"))

@@ -1,4 +1,5 @@
-"""Replaceable research services, independent of the agent loop."""
-from .registry import ModuleRegistry, ModuleContext
+"""Core research services and remote execution backends."""
 
-__all__ = ["ModuleRegistry", "ModuleContext"]
+from .services import ServiceRegistry, build_modules
+
+__all__ = ["ServiceRegistry", "build_modules"]

@@ -4,8 +4,22 @@
 model: deepseek-flash
 researcher_tools: single
 vision: false
-default_target: local
-targets: {}
+default_target: remote
+targets:
+  remote:
+    kind: ssh
+    host: connect.cqa1.seetacloud.com
+    port: 13614
+    user: root
+    password_file: pwd.key
+    remote_root: /root/autodl-tmp/tsfm
+    remote_python: /root/autodl-tmp/tsfm/.venv/bin/python
+    max_parallel_workers: 1
+    gpu_ids: ["0"]
+    env:
+      HF_ENDPOINT: https://hf-mirror.com
+      HF_HOME: /root/autodl-tmp/.cache/huggingface
+    description: "Remote AutoDL RTX 4090D (24GB) for Multivariate TSFM experiments"
 auxiliary_model: null          # defaults to model when null
 base_url: null                 # falls back to OPENAI_BASE_URL / .env
 api_key: null                  # falls back to OPENAI_API_KEY / .env
@@ -17,18 +31,19 @@ request_timeout: 180.0
 max_retries: 4
 
 workspace: ./workspace
+prompts_dir: ./prompts         # external Markdown prompts directory
 strict_roles: true             # host enforces permissions across all tool entry points
 role_permissions: {}           # optional explicit grants per researcher/coder/qa role
 modules:
-  literature: {enabled: true, contract: native, factory: evo_core.modules.native:literature_factory}
-  notebook: {enabled: true, contract: native, factory: evo_core.modules.native:notebook_factory}
-  experiments: {enabled: true, contract: native, factory: evo_core.modules.native:experiments_factory}
-  context: {enabled: true, contract: native, factory: evo_core.modules.native:context_factory}
-  tracing: {enabled: true, contract: native, factory: evo_core.modules.native:tracing_factory}
+  literature: true
+  notebook: true
+  experiments: true
+  context: true
+  tracing: true
 run_dir: ./run_meta
-science_python: null           # optional path to science python Scripts/bin dir
+science_python: .venv/Scripts  # project venv (Python 3.12); resolved from the launch directory
 dangerous_mode: false
-max_output_chars: 24000
+max_output_chars: 48000
 
 plugins:
   budget:
@@ -40,25 +55,20 @@ plugins:
 
   compactor:
     enabled: true
-    context_limit_tokens: 128000
-    trigger_ratio: 0.82
+    context_limit_tokens: 1000000  # deepseek-flash 1M context
+    trigger_ratio: 0.80            # summarize at 80% of the window
     edit_ratio: 0.65
-    keep_recent_messages: 14
-    keep_recent_tools: 12
-    min_clear_tokens: 8000
-    max_tool_result_chars: 12000
-    keep_recent_images: 2
-
-  literature:
-    enabled: false            # project literature module supplies find/add/list/read tools
-    providers: [arxiv, openalex, github, semantic_scholar, webpage]
-    timeout: 25.0
+    keep_recent_messages: 28       # doubled sliding window
+    keep_recent_tools: 24          # doubled tool-call window
+    min_clear_tokens: 16000
+    max_tool_result_chars: 24000
+    keep_recent_images: 4
 
   harness:
     enabled: true
     max_experiments: null
-    max_parallel_workers: 2
-    executor: local
+    max_parallel_workers: 1
+    executor: ssh
     max_archive_bytes: 40000000
     mlflow_tracking_uri: null
 
@@ -66,12 +76,3 @@ plugins:
     enabled: true
     check_python_syntax: true
     enforce_test_before_sweep: true
-
-  memory:
-    enabled: true
-    mode: lightweight          # off | lightweight | full
-    memory_dir: null           # defaults to <run_dir>/memory
-
-  skills:
-    enabled: false             # opt-in skill directories
-    dirs: []
