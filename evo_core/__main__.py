@@ -1,6 +1,6 @@
-"""Allow running `python -m evo_core`."""
+"""Allow `python -m evo_core ...`."""
 
-from .cli import main
+from .interfaces.cli import main
 
 if __name__ == "__main__":
     raise SystemExit(main())

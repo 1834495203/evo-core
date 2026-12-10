@@ -1,101 +1,90 @@
-"""Configuration loading for evo-core (pure dataclasses, no global state)."""
+"""Strongly-typed configuration loading for EvoCore (unified .env & secret file support)."""
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-import yaml
 from dotenv import dotenv_values
+import yaml
+
+from .domain.models import MountSpec, NetworkMode, SandboxMode, SandboxPolicy
 
 
 @dataclass
-class BudgetPluginConfig:
-    enabled: bool = True
+class BudgetConfig:
     max_calls: int | None = None
     max_wall_seconds: float | None = None
-    soft_converge_ratio: float = 0.75
-    hard_report_ratio: float = 0.90
-
-
-@dataclass
-class CompactorPluginConfig:
-    enabled: bool = True
-    context_limit_tokens: int = 128_000
-    trigger_ratio: float = 0.82
-    keep_recent_messages: int = 14
-    max_tool_result_chars: int = 12_000
-    edit_ratio: float = 0.65
-    keep_recent_tools: int = 12
-    min_clear_tokens: int = 8_000
-    keep_recent_images: int = 2
-
-
-@dataclass
-class TargetConfig:
-    kind: str = "local"  # local | docker | ssh
-    host: str = ""
-    port: int = 22
-    user: str = ""
-    password: str | None = None
-    password_env: str | None = None
-    password_file: str | None = None
-    key_path: str | None = None
-    remote_root: str = "~/.evo_remote"
-    remote_python: str = "python3"
-    max_parallel_workers: int = 1
-    max_archive_bytes: int = 40_000_000
-    gpu_ids: list[str] = field(default_factory=list)
-    datasets: dict[str, str] = field(default_factory=dict)
-    allowed_paths: list[str] = field(default_factory=list)
-    env: dict[str, str] = field(default_factory=dict)
-    description: str = ""
-
-
-@dataclass
-class HarnessPluginConfig:
-    enabled: bool = True
     max_experiments: int | None = None
-    max_parallel_workers: int = 2
-    experiments_between_reviews: int = 3
-    executor: str = "local"  # local | ssh
-    max_archive_bytes: int = 40_000_000
-    mlflow_tracking_uri: str | None = None
-    require_verification: bool = False
 
 
 @dataclass
-class SanityGatePluginConfig:
+class CompactorConfig:
     enabled: bool = True
-    check_python_syntax: bool = True
-    enforce_test_before_sweep: bool = True
+    context_limit_tokens: int = 1_000_000
+    trigger_ratio: float = 0.80
+    keep_recent_messages: int = 28
+    keep_recent_tools: int = 24
+    max_tool_result_chars: int = 24_000
 
 
 @dataclass
-class PluginsConfig:
-    budget: BudgetPluginConfig = field(default_factory=BudgetPluginConfig)
-    compactor: CompactorPluginConfig = field(default_factory=CompactorPluginConfig)
-    harness: HarnessPluginConfig = field(default_factory=HarnessPluginConfig)
-    sanity_gate: SanityGatePluginConfig = field(default_factory=SanityGatePluginConfig)
+class SandboxConfig:
+    backend: str = "local"  # local | docker | remote
+    mode: SandboxMode = "workspace_write"
+    network: NetworkMode = "off"
+    docker_image: str = "python:3.12-slim"
+    python_executable: str = ""
+    mounts: list[dict[str, Any]] = field(default_factory=list)
+    env: dict[str, str] = field(default_factory=dict)
+    remote_url: str = ""
+    remote_token: str | None = None
+    remote_token_env: str | None = None
+    remote_token_file: str | None = None
+
+    def to_policy(self, workspace: Path) -> SandboxPolicy:
+        parsed_mounts = tuple(
+            MountSpec(
+                source=str(m["source"]),
+                target=str(m["target"]),
+                read_only=bool(m.get("read_only", True)),
+            )
+            for m in self.mounts
+            if isinstance(m, dict) and m.get("source") and m.get("target")
+        )
+        return SandboxPolicy(
+            mode=self.mode,
+            workspace=str(workspace.resolve()),
+            mounts=parsed_mounts,
+            network=self.network,
+            env=dict(self.env),
+            python_executable=self.python_executable,
+        )
+
+    def resolve_remote_token(self) -> str | None:
+        if self.remote_token:
+            return self.remote_token
+        if self.remote_token_file:
+            secret = read_secret_file(self.remote_token_file)
+            if secret:
+                return secret
+        if self.remote_token_env:
+            env_values = load_env_file_values()
+            return os.environ.get(self.remote_token_env) or env_values.get(self.remote_token_env)
+        return None
 
 
 @dataclass
 class CoreConfig:
-    """Explicit runtime configuration for ResearchKernel and its plugins."""
-
     model: str = "deepseek-flash"
-    modules: dict[str, Any] = field(default_factory=dict)
-    strict_roles: bool | None = None
-    role_permissions: dict[str, list[str]] = field(default_factory=dict)
-    role_delegations: dict[str, list[str]] = field(default_factory=dict)
     auxiliary_model: str | None = None
     base_url: str | None = None
     api_key: str | None = None
-    thinking: str = "enabled"  # enabled | disabled | provider_default
-    reasoning_effort: str = "high"
+    thinking: str = "enabled"
+    reasoning_effort: str = "medium"
     temperature: float = 0.2
     max_output_tokens: int = 24_000
     request_timeout: float = 180.0
@@ -103,16 +92,16 @@ class CoreConfig:
 
     workspace: str = "./workspace"
     run_dir: str = "./run_meta"
-    prompts_dir: str | None = None
-    science_python: str | None = None
-    dangerous_mode: bool = False
-    max_output_chars: int = 24_000
+    prompts_dir: str | None = "./prompts"
+    max_output_chars: int = 48_000
+    check_python_syntax: bool = True
 
-    plugins: PluginsConfig = field(default_factory=PluginsConfig)
-    researcher_tools: str = "single"
-    vision: bool = False
-    default_target: str = "local"
-    targets: dict[str, TargetConfig] = field(default_factory=dict)
+    budget: BudgetConfig = field(default_factory=BudgetConfig)
+    compactor: CompactorConfig = field(default_factory=CompactorConfig)
+    sandbox: SandboxConfig = field(default_factory=SandboxConfig)
+
+    def effective_aux_model(self) -> str:
+        return self.auxiliary_model or self.model
 
     def secrets_to_redact(self, extra_secret: str | None = None) -> list[str]:
         secrets: list[str] = []
@@ -120,27 +109,13 @@ class CoreConfig:
             secrets.append(str(extra_secret))
         if self.api_key:
             secrets.append(str(self.api_key))
-        env_values = load_env_file_values()
-        for tcfg in self.targets.values():
-            pwd = tcfg.password if isinstance(tcfg, TargetConfig) else (tcfg or {}).get("password")
-            pwd_env = tcfg.password_env if isinstance(tcfg, TargetConfig) else (tcfg or {}).get("password_env")
-            pwd_file = tcfg.password_file if isinstance(tcfg, TargetConfig) else (tcfg or {}).get("password_file")
-            if pwd:
-                secrets.append(str(pwd))
-            if pwd_file:
-                file_secret = read_secret_file(str(pwd_file))
-                if file_secret:
-                    secrets.append(file_secret)
-            if pwd_env:
-                val = os.environ.get(pwd_env) or env_values.get(pwd_env)
-                if val:
-                    secrets.append(val)
+        tok = self.sandbox.resolve_remote_token()
+        if tok:
+            secrets.append(tok)
         return list(dict.fromkeys(s for s in secrets if s))
 
     def resolved_api_credentials(self, env_file: Path | None = None) -> tuple[str, str]:
-        """Resolve (api_key, base_url) from config, environment, or .env without mutating env."""
         env_values = load_env_file_values(env_file)
-
         api_key = (
             self.api_key
             or os.environ.get("CUSTOM_OPENAI_API_KEY")
@@ -163,9 +138,6 @@ class CoreConfig:
             raise ValueError(f"Invalid base_url: {base_url!r}")
         return api_key, base_url.rstrip("/")
 
-    def effective_aux_model(self) -> str:
-        return self.auxiliary_model or self.model
-
 
 def load_env_file_values(env_file: Path | None = None) -> dict[str, str]:
     """Load key/value pairs from the first available .env file without mutating os.environ."""
@@ -181,7 +153,7 @@ def load_env_file_values(env_file: Path | None = None) -> dict[str, str]:
 
 
 def read_secret_file(raw_path: str | None) -> str | None:
-    """Read a trimmed secret from a file path (resolved against cwd or package root)."""
+    """Read a trimmed secret from a file path (resolved against cwd or repo root)."""
     text = str(raw_path or "").strip()
     if not text:
         return None
@@ -214,7 +186,6 @@ def load_config(
     config_path: str | Path | None = None,
     overrides: dict[str, Any] | None = None,
 ) -> CoreConfig:
-    """Load CoreConfig from YAML file (if given) and apply explicit overrides."""
     cfg = CoreConfig()
     if config_path is not None:
         path = Path(config_path)
@@ -226,17 +197,4 @@ def load_config(
         _merge_dataclass(cfg, raw)
     if overrides:
         _merge_dataclass(cfg, overrides)
-    normalized_targets: dict[str, TargetConfig] = {}
-    for tname, tval in (cfg.targets or {}).items():
-        key = str(tname).strip()
-        if not key:
-            continue
-        if isinstance(tval, TargetConfig):
-            normalized_targets[key] = tval
-        elif isinstance(tval, dict):
-            normalized_targets[key] = _merge_dataclass(TargetConfig(), tval)
-        else:
-            raise ValueError(f"Invalid target configuration for '{tname}'")
-    cfg.targets = normalized_targets
-    cfg.researcher_tools = "single"
     return cfg

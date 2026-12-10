@@ -1,78 +1,46 @@
-# EvoCore configuration: minimal core kernel + pluggable modules.
-# Set max_calls: null and max_wall_seconds: null for unbounded autonomous runs.
+# EvoCore v2 configuration: host control plane + unified Sandbox + typed services + MCP
 
 model: deepseek-flash
-researcher_tools: single
-vision: false
-default_target: remote
-targets:
-  remote:
-    kind: ssh
-    host: connect.cqa1.seetacloud.com
-    port: 13614
-    user: root
-    password_file: pwd.key
-    remote_root: /root/autodl-tmp/tsfm
-    remote_python: /root/autodl-tmp/tsfm/.venv/bin/python
-    max_parallel_workers: 1
-    gpu_ids: ["0"]
-    env:
-      HF_ENDPOINT: https://hf-mirror.com
-      HF_HOME: /root/autodl-tmp/.cache/huggingface
-    description: "Remote AutoDL RTX 4090D (24GB) for Multivariate TSFM experiments"
-auxiliary_model: null          # defaults to model when null
+auxiliary_model: null
 base_url: null                 # falls back to OPENAI_BASE_URL / .env
 api_key: null                  # falls back to OPENAI_API_KEY / .env
 thinking: enabled              # enabled | disabled | provider_default
-reasoning_effort: medium       # low | medium | high (used when thinking=enabled)
+reasoning_effort: medium       # low | medium | high
 temperature: 0.2
 max_output_tokens: 24000
 request_timeout: 180.0
 max_retries: 4
 
 workspace: ./workspace
-prompts_dir: ./prompts         # external Markdown prompts directory
-strict_roles: true             # host enforces permissions across all tool entry points
-role_permissions: {}           # optional explicit grants per researcher/coder/qa role
-modules:
-  literature: true
-  notebook: true
-  experiments: true
-  context: true
-  tracing: true
 run_dir: ./run_meta
-science_python: .venv/Scripts  # project venv (Python 3.12); resolved from the launch directory
-dangerous_mode: false
+prompts_dir: ./prompts         # externalized Markdown prompts
 max_output_chars: 48000
+check_python_syntax: true
 
-plugins:
-  budget:
-    enabled: true
-    max_calls: null            # null = unlimited turns
-    max_wall_seconds: null     # null = unlimited wall time
-    soft_converge_ratio: 0.75
-    hard_report_ratio: 0.90
+budget:
+  max_calls: null              # null = unlimited
+  max_wall_seconds: null
+  max_experiments: null
 
-  compactor:
-    enabled: true
-    context_limit_tokens: 1000000  # deepseek-flash 1M context
-    trigger_ratio: 0.80            # summarize at 80% of the window
-    edit_ratio: 0.65
-    keep_recent_messages: 28       # doubled sliding window
-    keep_recent_tools: 24          # doubled tool-call window
-    min_clear_tokens: 16000
-    max_tool_result_chars: 24000
-    keep_recent_images: 4
+compactor:
+  enabled: true
+  context_limit_tokens: 1000000  # deepseek-flash 1M context
+  trigger_ratio: 0.80            # summarize at 80%
+  keep_recent_messages: 28       # doubled sliding window
+  keep_recent_tools: 24          # doubled tool-call window
+  max_tool_result_chars: 24000
 
-  harness:
-    enabled: true
-    max_experiments: null
-    max_parallel_workers: 1
-    executor: ssh
-    max_archive_bytes: 40000000
-    mlflow_tracking_uri: null
-
-  sanity_gate:
-    enabled: true
-    check_python_syntax: true
-    enforce_test_before_sweep: true
+sandbox:
+  backend: remote                # local | docker | remote
+  mode: workspace_write          # read_only | workspace_write | full_access
+  network: on                    # off | on
+  docker_image: python:3.12-slim
+  python_executable: /root/autodl-tmp/tsf/.venv/bin/python
+  mounts: []                     # e.g. [{source: /host/data, target: /data, read_only: true}]
+  env:
+    HF_ENDPOINT: https://hf-mirror.com
+    HF_HOME: /root/autodl-tmp/.cache/huggingface
+  # Remote runner daemon (HTTP + Bearer token over SSH -L tunnel):
+  remote_url: http://127.0.0.1:9000
+  remote_token_file: pwd.key
+  remote_token_env: null

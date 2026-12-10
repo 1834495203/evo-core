@@ -19,13 +19,13 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
-mcp = ["mcp>=1.0,<2"]
+mcp = ["mcp>=2.0"]
 tracking = ["mlflow>=3,<4"]
 ssh = ["paramiko>=3.4"]
 vision = ["pillow>=10.0"]
 
 [project.scripts]
-evocore = "evo_core.cli:main"
+evocore = "evo_core.interfaces.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["evo_core*"]
