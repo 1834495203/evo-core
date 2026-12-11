@@ -1,160 +1,141 @@
-"""Thin, strongly-typed operator service and stdio MCP server for EvoCore."""
+"""Strongly-typed EvoCoreOperator service and MCP server (zero untyped dicts)."""
 
 from __future__ import annotations
 
 import argparse
-import asyncio
-from dataclasses import asdict, dataclass, field
-import json
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import subprocess
 import sys
 from threading import RLock
 import time
-from typing import Any
 
-from ..config import CoreConfig, load_config
-from ..core.llm import ChatClient
-from ..domain.models import LogTail, SteerKind
+from langchain_core.language_models.chat_models import BaseChatModel
+
+from ..config import CoreConfig, OperatorPolicyConfig, ThinkingMode, load_config
+from ..core.llm import build_chat_model
+from ..domain.models import (
+    AskResponse,
+    ExperimentBrief,
+    JobState,
+    LogTail,
+    NoteBrief,
+    RunHandle,
+    RunListItem,
+    RunStatusReport,
+    SteerKind,
+    SteerReceipt,
+    StudyStatus,
+)
+from ..prompts import PromptCatalog
 from ..sandbox import build_backend
+from ..storage.checkpoint import RunCheckpointStore
 from ..storage.store import ResearchStore
 from .qa import CompanionQAAgent
 
 
 @dataclass(frozen=True)
-class RunHandle:
-    run_dir: str
-    workspace: str
-    config_path: str
-    pid: int
-    log_file: str
-    started_at: float
-    command: list[str] = field(default_factory=list)
+class _CachedStoreEntry:
+    key: str
+    store: ResearchStore
 
 
 @dataclass(frozen=True)
-class ExperimentBrief:
-    id: str
-    name: str
-    status: str
-    checks_passed: bool | None
-    stdout_tail: str = ""
-    stderr_tail: str = ""
-
-
-@dataclass(frozen=True)
-class RunStatusReport:
-    study_id: str
-    run_id: str
-    status: str
-    model_calls: int
-    tool_calls_total: int
-    input_tokens: int
-    cached_input_tokens: int
-    cache_hit_rate: float
-    elapsed_seconds: float
-    experiments: list[ExperimentBrief] = field(default_factory=list)
-    recent_notes: list[dict[str, str]] = field(default_factory=list)
-
-
-@dataclass(frozen=True)
-class SteerReceipt:
-    study_id: str
-    command_id: str
-    kind: str
-    text: str
-    status: str
-
-
-@dataclass(frozen=True)
-class AskResponse:
-    study_id: str
-    as_of: str
-    event_cursor: int
-    mode: str
-    answer: str
-
-
-@dataclass(frozen=True)
-class RunListItem:
-    name: str
-    run_dir: str
-    run_id: str
-    status: str
-    model_calls: int
-    experiments_total: int
-    experiments_running: int
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+class _CachedModelEntry:
+    key: str
+    model: BaseChatModel
 
 
 class EvoCoreOperator:
     """Reusable host-side operator service backing both MCP and Python callers."""
 
-    def __init__(self, default_config: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        default_config: str | Path | None = None,
+        *,
+        policy: OperatorPolicyConfig | None = None,
+    ) -> None:
         self.default_config = str(default_config) if default_config else None
+        self._policy = policy or OperatorPolicyConfig()
         self._lock = RLock()
-        self._stores: dict[str, ResearchStore] = {}
-        self._qa_clients: dict[str, ChatClient] = {}
+        self._stores: list[_CachedStoreEntry] = []
+        self._qa_models: list[_CachedModelEntry] = []
 
     def close(self) -> None:
         with self._lock:
             self._stores.clear()
-            self._qa_clients.clear()
+            self._qa_models.clear()
 
-    def _get_store(self, run_dir: str | Path) -> tuple[ResearchStore, str, Path]:
+    def _find_or_open_store(self, sys_root: Path, cfg: CoreConfig) -> ResearchStore:
+        key = str(sys_root)
+        with self._lock:
+            for item in self._stores:
+                if item.key == key:
+                    return item.store
+            created = ResearchStore(
+                sys_root,
+                busy_timeout_seconds=cfg.runtime_policy.sqlite_busy_timeout_seconds,
+                task_preview_chars=cfg.runtime_policy.study_event_preview_chars,
+            )
+            self._stores.append(_CachedStoreEntry(key=key, store=created))
+            return created
+
+    def _resolve_run_context(
+        self,
+        run_dir: str | Path,
+        config_path: str | None = None,
+    ) -> tuple[ResearchStore, RunCheckpointStore, str, Path, CoreConfig]:
         root = Path(run_dir).resolve()
         sys_root = root / "system" if (root / "system" / "research.sqlite3").is_file() else root
         if not (sys_root / "research.sqlite3").is_file():
             raise FileNotFoundError(f"No research.sqlite3 found under {root}")
-        key = str(sys_root)
-        with self._lock:
-            store = self._stores.get(key)
-            if store is None:
-                store = ResearchStore(sys_root)
-                self._stores[key] = store
 
         actual_run_dir = root if sys_root != root else root.parent
+        ckpt = RunCheckpointStore(actual_run_dir)
+        cfg = self._load_effective_config(ckpt, config_path)
+        store = self._find_or_open_store(sys_root, cfg)
+
+        summary = ckpt.load_summary()
+        live = ckpt.load_live_snapshot()
         study_id = ""
-        for fname in ("summary.json", "live_snapshot.json", "state.json"):
-            data = _read_json(actual_run_dir / fname)
-            study_id = str(data.get("study_id") or (data.get("study") or {}).get("id") or "")
-            if study_id:
-                break
+        if summary is not None and summary.study_id:
+            study_id = summary.study_id
+        elif live is not None:
+            study_id = live.study.id
+        else:
+            state = ckpt.load_state()
+            if state is not None:
+                study_id = state.runtime.study_id
+
         if not study_id:
             studies = store.list_studies()
             if not studies:
                 raise ValueError(f"No studies found in {sys_root}")
             study_id = studies[0].id
-        return store, study_id, actual_run_dir
+        return store, ckpt, study_id, actual_run_dir, cfg
 
-    def _resolve_config_path(self, actual_run_dir: Path, config_path: str | None) -> str | None:
+    def _resolve_config_path(self, ckpt: RunCheckpointStore, config_path: str | None) -> str | None:
         if config_path:
             return str(Path(config_path).resolve())
-        launcher = _read_json(actual_run_dir / "launcher.json")
-        if launcher.get("config_path"):
-            return str(launcher["config_path"])
+        launcher = ckpt.load_launcher()
+        if launcher is not None and launcher.config_path:
+            return launcher.config_path
         if self.default_config:
             return str(Path(self.default_config).resolve())
         default = Path.cwd() / "config.default.yaml"
         return str(default.resolve()) if default.is_file() else None
 
-    def _tail_job(self, actual_run_dir: Path, job_id: str, *, max_bytes: int, config_path: str | None) -> LogTail:
-        cfg_file = self._resolve_config_path(actual_run_dir, config_path)
-        cfg = load_config(cfg_file) if cfg_file and Path(cfg_file).is_file() else CoreConfig()
+    def _load_effective_config(self, ckpt: RunCheckpointStore, config_path: str | None) -> CoreConfig:
+        cfg_file = self._resolve_config_path(ckpt, config_path)
+        return load_config(cfg_file) if cfg_file and Path(cfg_file).is_file() else CoreConfig()
+
+    def _tail_job(self, actual_run_dir: Path, cfg: CoreConfig, job_id: str, *, max_bytes: int) -> LogTail:
         backend = build_backend(
             cfg.sandbox,
             workspace=Path(cfg.workspace).resolve(),
             executions_dir=actual_run_dir / "executions",
+            experiment_policy=cfg.experiment_policy,
         )
         try:
             return backend.tail_job(job_id, max_bytes=max_bytes)
@@ -196,17 +177,28 @@ class EvoCoreOperator:
             cmd.append("--resume")
 
         log_path = rdir / "mcp_run.log"
-        popen_kwargs: dict[str, Any] = {"cwd": str(Path.cwd()), "stdin": subprocess.DEVNULL}
-        if os.name == "nt":
-            popen_kwargs["creationflags"] = (
-                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                | getattr(subprocess, "DETACHED_PROCESS", 0)
-            )
-        else:
-            popen_kwargs["start_new_session"] = True
-
         with log_path.open("ab") as fh:
-            proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, **popen_kwargs)
+            if os.name == "nt":
+                flags = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)) | int(
+                    getattr(subprocess, "DETACHED_PROCESS", 0)
+                )
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(Path.cwd()),
+                    stdin=subprocess.DEVNULL,
+                    stdout=fh,
+                    stderr=subprocess.STDOUT,
+                    creationflags=flags,
+                )
+            else:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(Path.cwd()),
+                    stdin=subprocess.DEVNULL,
+                    stdout=fh,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
 
         handle = RunHandle(
             run_dir=str(rdir),
@@ -215,9 +207,9 @@ class EvoCoreOperator:
             pid=int(proc.pid),
             log_file=str(log_path),
             started_at=time.time(),
-            command=cmd,
+            command=tuple(cmd),
         )
-        (rdir / "launcher.json").write_text(json.dumps(asdict(handle), ensure_ascii=False, indent=2), encoding="utf-8")
+        RunCheckpointStore(rdir).save_launcher(handle)
         return handle
 
     def status(
@@ -225,101 +217,126 @@ class EvoCoreOperator:
         run_dir: str,
         *,
         include_tails: bool = True,
-        max_tail_bytes: int = 1600,
+        max_tail_bytes: int | None = None,
         config_path: str | None = None,
     ) -> RunStatusReport:
-        store, study_id, actual_run_dir = self._get_store(run_dir)
+        store, ckpt, study_id, actual_run_dir, cfg = self._resolve_run_context(run_dir, config_path)
+        eff_tail_bytes = cfg.operator_policy.status_tail_max_bytes if max_tail_bytes is None else max_tail_bytes
         snap = store.snapshot(study_id)
-        live = _read_json(actual_run_dir / "live_snapshot.json")
-        rt = live.get("runtime") or _read_json(actual_run_dir / "summary.json")
+        live = ckpt.load_live_snapshot()
+        rt = (live.runtime if live is not None else None) or ckpt.load_summary()
 
-        inp = int(rt.get("input_tokens") or 0)
-        cached = int(rt.get("cached_input_tokens") or 0)
+        inp = rt.input_tokens if rt is not None else 0
+        cached = rt.cached_input_tokens if rt is not None else 0
         hit_rate = round((cached / inp) * 100.0, 2) if inp > 0 else 0.0
 
         exps: list[ExperimentBrief] = []
-        for e in snap.get("experiments") or []:
-            st = str(e.get("status") or "")
-            tail = self._tail_job(actual_run_dir, e["id"], max_bytes=max_tail_bytes, config_path=config_path) if (include_tails and st == "running") else LogTail(e["id"])
+        for exp in snap.experiments:
+            tail = (
+                self._tail_job(actual_run_dir, cfg, exp.id, max_bytes=eff_tail_bytes)
+                if (include_tails and exp.status == JobState.RUNNING)
+                else LogTail(job_id=exp.id)
+            )
             exps.append(
                 ExperimentBrief(
-                    id=e["id"],
-                    name=str((e.get("spec") or {}).get("name") or ""),
-                    status=st,
-                    checks_passed=e.get("checks_passed"),
+                    id=exp.id,
+                    name=exp.spec.name,
+                    status=exp.status,
+                    checks_passed=exp.checks_passed,
                     stdout_tail=tail.stdout_tail,
                     stderr_tail=tail.stderr_tail,
                 )
             )
 
-        notes = [
-            {"id": n["id"], "kind": n["kind"], "text": str(n["text"])[:240]}
-            for n in (snap.get("notes") or [])[-5:]
-        ]
+        notes_cap = cfg.operator_policy.status_recent_notes_count
+        preview_cap = cfg.operator_policy.status_note_preview_chars
+        notes = tuple(
+            NoteBrief(id=n.id, kind=n.kind, text=n.text[:preview_cap])
+            for n in snap.notes[-notes_cap:]
+        )
+
         return RunStatusReport(
             study_id=study_id,
-            run_id=str(rt.get("run_id") or ""),
-            status=str(rt.get("status") or snap["study"]["status"]),
-            model_calls=int(rt.get("model_calls") or 0),
-            tool_calls_total=int(rt.get("tool_calls_total") or 0),
+            run_id=rt.run_id if rt is not None else "",
+            status=rt.status if rt is not None else snap.study.status,
+            model_calls=rt.model_calls if rt is not None else 0,
+            tool_calls_total=rt.tool_calls_total if rt is not None else 0,
             input_tokens=inp,
             cached_input_tokens=cached,
             cache_hit_rate=hit_rate,
-            elapsed_seconds=float(rt.get("elapsed_seconds") or 0.0),
-            experiments=exps,
+            elapsed_seconds=rt.elapsed_seconds if rt is not None else 0.0,
+            experiments=tuple(exps),
             recent_notes=notes,
         )
 
     def tail_experiment(
-        self, run_dir: str, job_id: str, *, max_bytes: int = 4000, config_path: str | None = None
+        self,
+        run_dir: str,
+        job_id: str,
+        *,
+        max_bytes: int | None = None,
+        config_path: str | None = None,
     ) -> LogTail:
-        _, _, actual_run_dir = self._get_store(run_dir)
-        return self._tail_job(actual_run_dir, job_id, max_bytes=max_bytes, config_path=config_path)
+        _, _, _, actual_run_dir, cfg = self._resolve_run_context(run_dir, config_path)
+        eff_bytes = cfg.operator_policy.experiment_tail_max_bytes if max_bytes is None else max_bytes
+        return self._tail_job(actual_run_dir, cfg, job_id, max_bytes=eff_bytes)
+
+    def _resolve_qa_model(self, cfg: CoreConfig, cfg_file: str | None) -> BaseChatModel:
+        model_name = cfg.effective_aux_model()
+        cache_key = f"{cfg_file or 'default'}::{model_name}"
+        with self._lock:
+            for item in self._qa_models:
+                if item.key == cache_key:
+                    return item.model
+            creds = cfg.resolved_api_credentials()
+            created = build_chat_model(
+                api_key=creds.api_key,
+                base_url=creds.base_url,
+                model=model_name,
+                thinking=ThinkingMode.DISABLED,
+                temperature=cfg.temperature,
+                max_output_tokens=cfg.qa_policy.max_output_tokens,
+                timeout=cfg.qa_policy.request_timeout_seconds,
+                max_retries=cfg.max_retries,
+            )
+            self._qa_models.append(_CachedModelEntry(key=cache_key, model=created))
+            return created
 
     def ask(
-        self, run_dir: str, question: str, *, no_llm: bool = False, config_path: str | None = None
+        self,
+        run_dir: str,
+        question: str,
+        *,
+        no_llm: bool = False,
+        config_path: str | None = None,
     ) -> AskResponse:
-        store, study_id, actual_run_dir = self._get_store(run_dir)
-        llm_client: ChatClient | None = None
-        model_name: str | None = None
-        cfg_file = self._resolve_config_path(actual_run_dir, config_path)
-        cfg = load_config(cfg_file) if cfg_file and Path(cfg_file).is_file() else CoreConfig()
+        store, ckpt, study_id, _, cfg = self._resolve_run_context(run_dir, config_path)
+        cfg_file = self._resolve_config_path(ckpt, config_path)
+        qa_model = None if no_llm else self._resolve_qa_model(cfg, cfg_file)
+        qa = CompanionQAAgent(
+            repository=store,
+            prompt_catalog=PromptCatalog(cfg.prompts_dir),
+            policy=cfg.qa_policy,
+            chat_model=qa_model,
+        )
+        return qa.answer(study_id, question, use_llm=not no_llm)
 
-        if not no_llm:
-            model_name = cfg.effective_aux_model()
-            cache_key = f"{cfg_file or 'default'}::{model_name}"
-            with self._lock:
-                llm_client = self._qa_clients.get(cache_key)
-                if llm_client is None:
-                    api_key, base_url = cfg.resolved_api_credentials()
-                    llm_client = ChatClient(
-                        api_key=api_key,
-                        base_url=base_url,
-                        default_model=model_name,
-                        thinking="disabled",
-                        timeout=60.0,
-                    )
-                    self._qa_clients[cache_key] = llm_client
-
-        qa = CompanionQAAgent(store, llm_client=llm_client, model=model_name, prompts_dir=cfg.prompts_dir)
-        ans = qa.answer(study_id, question, use_llm=not no_llm)
-        return AskResponse(
+    def steer(self, run_dir: str, kind: SteerKind | str, text: str = "") -> SteerReceipt:
+        steer_kind = kind if isinstance(kind, SteerKind) else SteerKind(kind)
+        store, _, study_id, _, _ = self._resolve_run_context(run_dir)
+        cmd = store.add_command(study_id, steer_kind, text)
+        return SteerReceipt(
             study_id=study_id,
-            as_of=str(ans["as_of"]),
-            event_cursor=int(ans["event_cursor"]),
-            mode=str(ans["mode"]),
-            answer=str(ans["answer"]),
+            command_id=cmd.id,
+            kind=cmd.kind,
+            text=cmd.text,
+            status=cmd.status,
         )
 
-    def steer(self, run_dir: str, kind: SteerKind, text: str = "") -> SteerReceipt:
-        store, study_id, _ = self._get_store(run_dir)
-        cmd = store.add_command(study_id, kind, text)
-        return SteerReceipt(study_id=study_id, command_id=cmd.id, kind=cmd.kind, text=cmd.text, status=cmd.status)
-
-    def list_runs(self, runs_root: str = "runs") -> list[RunListItem]:
+    def list_runs(self, runs_root: str = "runs") -> tuple[RunListItem, ...]:
         root = Path(runs_root).resolve()
         if not root.is_dir():
-            return []
+            return ()
         items: list[RunListItem] = []
         for cand in sorted(root.iterdir()):
             if not cand.is_dir():
@@ -327,21 +344,22 @@ class EvoCoreOperator:
             rm = cand / "run_meta" if (cand / "run_meta").is_dir() else cand
             if not ((rm / "system" / "research.sqlite3").is_file() or (rm / "research.sqlite3").is_file()):
                 continue
-            live = _read_json(rm / "live_snapshot.json")
-            rt = live.get("runtime") or _read_json(rm / "summary.json")
-            exps = live.get("experiments") or []
+            ckpt = RunCheckpointStore(rm)
+            live = ckpt.load_live_snapshot()
+            rt = (live.runtime if live is not None else None) or ckpt.load_summary()
+            exps = live.experiments if live is not None else ()
             items.append(
                 RunListItem(
                     name=cand.name,
                     run_dir=str(rm),
-                    run_id=str(rt.get("run_id") or ""),
-                    status=str(rt.get("status") or "unknown"),
-                    model_calls=int(rt.get("model_calls") or 0),
+                    run_id=rt.run_id if rt is not None else "",
+                    status=rt.status if rt is not None else StudyStatus.UNKNOWN,
+                    model_calls=rt.model_calls if rt is not None else 0,
                     experiments_total=len(exps),
-                    experiments_running=sum(1 for e in exps if e.get("status") == "running"),
+                    experiments_running=sum(1 for e in exps if e.status == JobState.RUNNING),
                 )
             )
-        return items
+        return tuple(items)
 
 
 def create_mcp_server(default_config: str | None = None):
@@ -361,20 +379,18 @@ def create_mcp_server(default_config: str | None = None):
         model: str | None = None,
         max_calls: int | None = None,
         resume: bool = False,
-    ) -> dict[str, Any]:
+    ) -> RunHandle:
         """Launch an autonomous EvoCore research run asynchronously in a detached process."""
-        return asdict(
-            operator.start_run(
-                workspace=workspace,
-                run_dir=run_dir,
-                prompt=prompt,
-                prompt_file=prompt_file,
-                config_path=config_path,
-                rubric=rubric,
-                model=model,
-                max_calls=max_calls,
-                resume=resume,
-            )
+        return operator.start_run(
+            workspace=workspace,
+            run_dir=run_dir,
+            prompt=prompt,
+            prompt_file=prompt_file,
+            config_path=config_path,
+            rubric=rubric,
+            model=model,
+            max_calls=max_calls,
+            resume=resume,
         )
 
     @mcp.tool()
@@ -383,15 +399,13 @@ def create_mcp_server(default_config: str | None = None):
         include_tails: bool = True,
         max_tail_bytes: int = 1600,
         config_path: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> RunStatusReport:
         """Inspect live study status, cache metrics, experiments, and live stdout/stderr tails."""
-        return asdict(
-            operator.status(
-                run_dir,
-                include_tails=include_tails,
-                max_tail_bytes=max_tail_bytes,
-                config_path=config_path,
-            )
+        return operator.status(
+            run_dir,
+            include_tails=include_tails,
+            max_tail_bytes=max_tail_bytes,
+            config_path=config_path,
         )
 
     @mcp.tool()
@@ -400,15 +414,13 @@ def create_mcp_server(default_config: str | None = None):
         job_id: str,
         max_bytes: int = 4000,
         config_path: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> LogTail:
         """Fetch live stdout/stderr tail for an experiment."""
-        return asdict(
-            operator.tail_experiment(
-                run_dir,
-                job_id,
-                max_bytes=max_bytes,
-                config_path=config_path,
-            )
+        return operator.tail_experiment(
+            run_dir,
+            job_id,
+            max_bytes=max_bytes,
+            config_path=config_path,
         )
 
     @mcp.tool()
@@ -417,15 +429,13 @@ def create_mcp_server(default_config: str | None = None):
         question: str,
         no_llm: bool = False,
         config_path: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> AskResponse:
         """Ask the read-only Companion Q&A Agent about progress, evidence, or results."""
-        return asdict(
-            operator.ask(
-                run_dir,
-                question,
-                no_llm=no_llm,
-                config_path=config_path,
-            )
+        return operator.ask(
+            run_dir,
+            question,
+            no_llm=no_llm,
+            config_path=config_path,
         )
 
     @mcp.tool()
@@ -433,14 +443,14 @@ def create_mcp_server(default_config: str | None = None):
         run_dir: str,
         kind: SteerKind,
         text: str = "",
-    ) -> dict[str, Any]:
+    ) -> SteerReceipt:
         """Send a suggestion, change_direction, pause, or resume command to a study."""
-        return asdict(operator.steer(run_dir, kind, text))
+        return operator.steer(run_dir, kind, text)
 
     @mcp.tool()
-    def evocore_list_runs(runs_root: str = "runs") -> list[dict[str, Any]]:
+    def evocore_list_runs(runs_root: str = "runs") -> tuple[RunListItem, ...]:
         """List EvoCore runs under a runs directory."""
-        return [asdict(item) for item in operator.list_runs(runs_root)]
+        return operator.list_runs(runs_root)
 
     return mcp, operator
 

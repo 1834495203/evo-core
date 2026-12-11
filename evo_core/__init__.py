@@ -1,5 +1,6 @@
-"""EvoCore: host control plane + unified Sandbox execution + strongly-typed services + MCP."""
+"""EvoCore: strongly-typed autonomous scientific research kernel with Constructor DI."""
 
+from .bootstrap import KernelBuilder
 from .config import CoreConfig, SandboxConfig, load_config
 from .core.kernel import ResearchKernel
 from .core.llm import ChatClient
@@ -10,6 +11,7 @@ __all__ = [
     "ChatClient",
     "CoreConfig",
     "EvoCoreOperator",
+    "KernelBuilder",
     "ResearchKernel",
     "ResearchStore",
     "SandboxConfig",

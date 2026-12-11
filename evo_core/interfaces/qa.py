@@ -1,81 +1,72 @@
-"""Read-only Companion Q&A Agent grounded strictly in ResearchStore snapshots."""
+"""Read-only Companion Q&A service returning strongly-typed AskResponse (zero untyped dicts)."""
 
 from __future__ import annotations
 
-import json
-from typing import Any
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import HumanMessage, SystemMessage
 
-from ..domain.ports import LLMClient
-from ..prompts import load_prompt
-from ..storage.store import ResearchStore
+from ..config import QaPolicyConfig
+from ..core.llm import extract_text
+from ..domain.models import AskMode, AskResponse, StudySnapshot
+from ..domain.ports import ResearchRepository
+from ..prompts import PromptCatalog
 
 
 class CompanionQAAgent:
-    """Answers user questions from durable snapshots without interrupting the main run."""
+    """Constructor-injected read-only Q&A agent grounded strictly in StudySnapshot."""
 
     def __init__(
         self,
-        store: ResearchStore,
         *,
-        llm_client: LLMClient | None = None,
-        model: str | None = None,
-        prompts_dir: str | None = None,
+        repository: ResearchRepository,
+        prompt_catalog: PromptCatalog,
+        policy: QaPolicyConfig,
+        chat_model: BaseChatModel | None = None,
     ) -> None:
-        self.store = store
-        self.llm_client = llm_client
-        self.model = model
-        self.prompts_dir = prompts_dir
+        self._repository = repository
+        self._prompt_catalog = prompt_catalog
+        self._policy = policy
+        self._chat_model = chat_model
 
-    @staticmethod
-    def _structured_summary(snap: dict[str, Any]) -> str:
-        study = snap["study"]
-        exps = snap.get("experiments") or []
-        notes = snap.get("notes") or []
+    def _structured_summary(self, snap: StudySnapshot) -> str:
         lines = [
-            f"Study {study['id']} (as_of={snap['as_of']}, status={study['status']}, cursor={snap['event_cursor']})",
-            f"Experiments: {len(exps)} | Notes: {len(notes)} | Papers: {len(snap.get('papers') or [])}",
+            f"Study {snap.study.id} (as_of={snap.as_of}, status={snap.study.status.value}, cursor={snap.event_cursor})",
+            f"Experiments: {len(snap.experiments)} | Notes: {len(snap.notes)} | Papers: {len(snap.papers)}",
         ]
-        for exp in exps[-6:]:
-            spec = exp.get("spec") or {}
+        for exp in snap.experiments[-self._policy.summary_recent_experiments :]:
+            metrics_str = ", ".join(f"{m.name}={m.value}" for m in exp.metrics) or "none"
             lines.append(
-                f"  - {exp['id']} ({spec.get('name', '')}) [{exp['status']} | checks={exp.get('checks_passed')}] "
-                f"metrics={exp.get('metrics') or {}}"
+                f"  - {exp.id} ({exp.spec.name}) [{exp.status.value} | checks={exp.checks_passed}] "
+                f"metrics=[{metrics_str}]"
             )
-        for note in notes[-5:]:
-            lines.append(f"  - [{note['id']} | {note['kind']} | {note['status']}] {note['text'][:180]}")
+        for note in snap.notes[-self._policy.summary_recent_notes :]:
+            preview = note.text[: self._policy.note_preview_chars]
+            lines.append(f"  - [{note.id} | {note.kind.value} | {note.status.value}] {preview}")
         return "\n".join(lines)
 
-    def answer(self, study_id: str, question: str, *, use_llm: bool = True) -> dict[str, Any]:
-        snap = self.store.snapshot(study_id)
-        if not use_llm or self.llm_client is None:
-            return {
-                "study_id": study_id,
-                "as_of": snap["as_of"],
-                "event_cursor": snap["event_cursor"],
-                "mode": "deterministic",
-                "answer": self._structured_summary(snap),
-            }
+    def answer(self, study_id: str, question: str, *, use_llm: bool = True) -> AskResponse:
+        snap = self._repository.snapshot(study_id)
+        if not use_llm or self._chat_model is None:
+            return AskResponse(
+                study_id=study_id,
+                as_of=snap.as_of,
+                event_cursor=snap.event_cursor,
+                mode=AskMode.DETERMINISTIC,
+                answer=self._structured_summary(snap),
+            )
 
-        sys_prompt = load_prompt("companion_qa", prompts_dir=self.prompts_dir)
-        resp = self.llm_client.complete(
-            [
-                {"role": "system", "content": sys_prompt},
-                {
-                    "role": "user",
-                    "content": (
-                        f"Snapshot:\n{json.dumps(snap, ensure_ascii=False)[:40000]}\n\n"
-                        f"User question: {question}"
-                    ),
-                },
-            ],
-            model=self.model,
-            max_tokens=1500,
-            thinking_override="disabled",
+        sys_prompt = self._prompt_catalog.load("companion_qa")
+        snapshot_json = snap.model_dump_json()[: self._policy.snapshot_max_chars]
+        user_payload = f"Snapshot:\n{snapshot_json}\n\nUser question: {question}"
+
+        ai_msg = self._chat_model.invoke(
+            [SystemMessage(content=sys_prompt), HumanMessage(content=user_payload)]
         )
-        return {
-            "study_id": study_id,
-            "as_of": snap["as_of"],
-            "event_cursor": snap["event_cursor"],
-            "mode": "llm",
-            "answer": (resp.content or "").strip() or self._structured_summary(snap),
-        }
+        text = extract_text(ai_msg.content).strip() or self._structured_summary(snap)
+        return AskResponse(
+            study_id=study_id,
+            as_of=snap.as_of,
+            event_cursor=snap.event_cursor,
+            mode=AskMode.LLM,
+            answer=text,
+        )

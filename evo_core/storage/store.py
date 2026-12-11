@@ -1,30 +1,48 @@
-"""Unified SQLite ResearchStore + content-addressed artifact storage.
-
-Replaces the legacy split SQLite/projection/document stores with a single durable ledger.
-"""
+"""Unified SQLite ResearchStore + content-addressed artifact storage (zero untyped dicts)."""
 
 from __future__ import annotations
 
-from dataclasses import asdict
 import hashlib
-import json
 from pathlib import Path
 import sqlite3
 import threading
 import time
-from typing import Any
 from uuid import uuid4
 
+from pydantic import TypeAdapter
+
+from ..domain.events import (
+    CommandQueuedAudit,
+    NoteSavedAudit,
+    StudyAuditEvent,
+    StudyCreatedAudit,
+    StudyStatusAudit,
+)
 from ..domain.models import (
+    ArtifactEntry,
     CheckResult,
+    CommandStatus,
     ExperimentRun,
     ExperimentSpec,
+    JobState,
+    MetricEntry,
     Note,
+    NoteKind,
+    NoteStatus,
     Paper,
+    ReadingDepth,
+    RuntimeSummary,
     SteerCommand,
     SteerKind,
     Study,
+    StudySnapshot,
+    StudyStatus,
 )
+
+_METRICS_ADAPTER = TypeAdapter(tuple[MetricEntry, ...])
+_CHECKS_ADAPTER = TypeAdapter(tuple[CheckResult, ...])
+_ARTIFACTS_ADAPTER = TypeAdapter(tuple[ArtifactEntry, ...])
+_REFS_ADAPTER = TypeAdapter(tuple[str, ...])
 
 _SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -41,11 +59,11 @@ CREATE TABLE IF NOT EXISTS experiments (
     spec_json TEXT NOT NULL,
     status TEXT NOT NULL,
     exit_code INTEGER,
-    metrics_json TEXT NOT NULL DEFAULT '{}',
+    metrics_json TEXT NOT NULL DEFAULT '[]',
     checks_json TEXT NOT NULL DEFAULT '[]',
     checks_passed INTEGER,
     error TEXT NOT NULL DEFAULT '',
-    artifacts_json TEXT NOT NULL DEFAULT '{}',
+    artifacts_json TEXT NOT NULL DEFAULT '[]',
     created_at REAL NOT NULL,
     finished_at REAL
 );
@@ -89,20 +107,28 @@ CREATE TABLE IF NOT EXISTS events (
 
 
 class ResearchStore:
-    """Single source of truth for studies, experiments, notes, papers, commands, and artifacts."""
+    """Strongly-typed SQLite implementation of ResearchRepository."""
 
-    def __init__(self, root: str | Path) -> None:
+    def __init__(
+        self,
+        root: str | Path,
+        *,
+        busy_timeout_seconds: float = 30.0,
+        task_preview_chars: int = 200,
+    ) -> None:
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.db_path = self.root / "research.sqlite3"
         self.artifacts_dir = self.root / "artifacts"
         self.artifacts_dir.mkdir(exist_ok=True)
+        self._busy_timeout_seconds = busy_timeout_seconds
+        self._task_preview_chars = task_preview_chars
         self._lock = threading.RLock()
         with self._connect() as conn:
             conn.executescript(_SCHEMA)
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        conn = sqlite3.connect(str(self.db_path), timeout=self._busy_timeout_seconds)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -129,13 +155,13 @@ class ResearchStore:
     def create_study(self, task: str, *, study_id: str | None = None) -> Study:
         sid = study_id or f"study-{uuid4().hex[:10]}"
         now = time.time()
-        study = Study(id=sid, task=task, status="running", plan_version=1, created_at=now)
+        study = Study(id=sid, task=task, status=StudyStatus.RUNNING, plan_version=1, created_at=now)
         with self._lock, self._connect() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO studies(id, task, status, plan_version, created_at) VALUES (?,?,?,?,?)",
-                (study.id, study.task, study.status, study.plan_version, study.created_at),
+                (study.id, study.task, study.status.value, study.plan_version, study.created_at),
             )
-        self.append_event(sid, "study.created", {"task": task[:200]})
+        self.append_event(sid, StudyCreatedAudit(task_preview=task[: self._task_preview_chars]))
         return study
 
     def get_study(self, study_id: str) -> Study:
@@ -144,31 +170,31 @@ class ResearchStore:
         if row is None:
             raise KeyError(f"Study not found: {study_id}")
         return Study(
-            id=row["id"],
-            task=row["task"],
-            status=row["status"],
+            id=str(row["id"]),
+            task=str(row["task"]),
+            status=StudyStatus(str(row["status"])),
             plan_version=int(row["plan_version"]),
             created_at=float(row["created_at"]),
         )
 
-    def list_studies(self) -> list[Study]:
+    def list_studies(self) -> tuple[Study, ...]:
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM studies ORDER BY created_at DESC").fetchall()
-        return [
+        return tuple(
             Study(
-                id=r["id"],
-                task=r["task"],
-                status=r["status"],
+                id=str(r["id"]),
+                task=str(r["task"]),
+                status=StudyStatus(str(r["status"])),
                 plan_version=int(r["plan_version"]),
                 created_at=float(r["created_at"]),
             )
             for r in rows
-        ]
+        )
 
-    def update_study_status(self, study_id: str, status: str) -> None:
+    def update_study_status(self, study_id: str, status: StudyStatus) -> None:
         with self._lock, self._connect() as conn:
-            conn.execute("UPDATE studies SET status=? WHERE id=?", (status, study_id))
-        self.append_event(study_id, "study.status", {"status": status})
+            conn.execute("UPDATE studies SET status=? WHERE id=?", (status.value, study_id))
+        self.append_event(study_id, StudyStatusAudit(status=status))
 
     # ---- Experiments ----
 
@@ -179,6 +205,9 @@ class ResearchStore:
 
     def save_experiment(self, run: ExperimentRun) -> ExperimentRun:
         checks_passed_int = None if run.checks_passed is None else (1 if run.checks_passed else 0)
+        metrics_json = _METRICS_ADAPTER.dump_json(run.metrics).decode("utf-8")
+        checks_json = _CHECKS_ADAPTER.dump_json(run.checks).decode("utf-8")
+        artifacts_json = _ARTIFACTS_ADAPTER.dump_json(run.artifacts).decode("utf-8")
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
@@ -190,14 +219,14 @@ class ResearchStore:
                 (
                     run.id,
                     run.study_id,
-                    json.dumps(asdict(run.spec), ensure_ascii=False),
-                    run.status,
+                    run.spec.model_dump_json(),
+                    run.status.value,
                     run.exit_code,
-                    json.dumps(run.metrics, ensure_ascii=False),
-                    json.dumps([asdict(c) for c in run.checks], ensure_ascii=False),
+                    metrics_json,
+                    checks_json,
                     checks_passed_int,
                     run.error,
-                    json.dumps(run.artifacts, ensure_ascii=False),
+                    artifacts_json,
                     run.created_at,
                     run.finished_at,
                 ),
@@ -206,35 +235,27 @@ class ResearchStore:
 
     @staticmethod
     def _row_to_experiment(row: sqlite3.Row) -> ExperimentRun:
-        sd = json.loads(row["spec_json"])
-        spec = ExperimentSpec(
-            name=sd["name"],
-            purpose=sd["purpose"],
-            comparison=sd["comparison"],
-            metrics=tuple(sd.get("metrics") or ()),
-            entrypoint=sd.get("entrypoint", ""),
-            command=sd.get("command", ""),
-            files=tuple(sd.get("files") or ()),
-            check_entrypoint=sd.get("check_entrypoint", ""),
-            metrics_path=sd.get("metrics_path", "outputs/metrics.json"),
-            parent_id=sd.get("parent_id"),
-            backend=sd.get("backend", "local"),
-        )
-        checks = [CheckResult(**c) for c in json.loads(row["checks_json"] or "[]")]
+        spec = ExperimentSpec.model_validate_json(str(row["spec_json"]))
+        metrics_raw = str(row["metrics_json"] or "[]").strip()
+        metrics = () if metrics_raw in {"", "{}"} else _METRICS_ADAPTER.validate_json(metrics_raw)
+        checks_raw = str(row["checks_json"] or "[]").strip()
+        checks = () if not checks_raw else _CHECKS_ADAPTER.validate_json(checks_raw)
+        artifacts_raw = str(row["artifacts_json"] or "[]").strip()
+        artifacts = () if artifacts_raw in {"", "{}"} else _ARTIFACTS_ADAPTER.validate_json(artifacts_raw)
         cp = row["checks_passed"]
         return ExperimentRun(
-            id=row["id"],
-            study_id=row["study_id"],
+            id=str(row["id"]),
+            study_id=str(row["study_id"]),
             spec=spec,
-            status=row["status"],
-            exit_code=row["exit_code"],
-            metrics=json.loads(row["metrics_json"] or "{}"),
+            status=JobState(str(row["status"])),
+            exit_code=None if row["exit_code"] is None else int(row["exit_code"]),
+            metrics=metrics,
             checks=checks,
             checks_passed=None if cp is None else bool(cp),
-            error=row["error"] or "",
-            artifacts=json.loads(row["artifacts_json"] or "{}"),
+            error=str(row["error"] or ""),
+            artifacts=artifacts,
             created_at=float(row["created_at"]),
-            finished_at=row["finished_at"],
+            finished_at=None if row["finished_at"] is None else float(row["finished_at"]),
         )
 
     def get_experiment(self, job_id: str) -> ExperimentRun:
@@ -244,23 +265,23 @@ class ResearchStore:
             raise KeyError(f"Experiment not found: {job_id}")
         return self._row_to_experiment(row)
 
-    def list_experiments(self, study_id: str) -> list[ExperimentRun]:
+    def list_experiments(self, study_id: str) -> tuple[ExperimentRun, ...]:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM experiments WHERE study_id=? ORDER BY created_at ASC", (study_id,)
             ).fetchall()
-        return [self._row_to_experiment(r) for r in rows]
+        return tuple(self._row_to_experiment(r) for r in rows)
 
     # ---- Notes ----
 
     def save_note(
         self,
         study_id: str,
-        kind: str,
+        kind: NoteKind,
         text: str,
         *,
         note_id: str | None = None,
-        status: str = "active",
+        status: NoteStatus = NoteStatus.ACTIVE,
         refs: tuple[str, ...] = (),
     ) -> Note:
         now = time.time()
@@ -283,38 +304,48 @@ class ResearchStore:
                 version=version,
                 created_at=now,
             )
+            refs_json = _REFS_ADAPTER.dump_json(note.refs).decode("utf-8")
             conn.execute(
                 """
                 INSERT OR REPLACE INTO notes(id, study_id, kind, text, status, refs_json, version, created_at)
                 VALUES (?,?,?,?,?,?,?,?)
                 """,
-                (note.id, note.study_id, note.kind, note.text, note.status, json.dumps(list(note.refs)), note.version, note.created_at),
+                (
+                    note.id,
+                    note.study_id,
+                    note.kind.value,
+                    note.text,
+                    note.status.value,
+                    refs_json,
+                    note.version,
+                    note.created_at,
+                ),
             )
-        self.append_event(study_id, "note.saved", {"note_id": note.id, "kind": note.kind, "version": note.version})
+        self.append_event(study_id, NoteSavedAudit(note_id=note.id, kind=note.kind, version=note.version))
         return note
 
-    def list_notes(self, study_id: str, *, kind: str = "") -> list[Note]:
-        sql = "SELECT * FROM notes WHERE study_id=?"
-        params: list[Any] = [study_id]
-        if kind:
-            sql += " AND kind=?"
-            params.append(kind)
-        sql += " ORDER BY created_at ASC"
+    def list_notes(self, study_id: str, *, kind: NoteKind | None = None) -> tuple[Note, ...]:
+        if kind is not None:
+            sql = "SELECT * FROM notes WHERE study_id=? AND kind=? ORDER BY created_at ASC"
+            params: tuple[str, ...] = (study_id, kind.value)
+        else:
+            sql = "SELECT * FROM notes WHERE study_id=? ORDER BY created_at ASC"
+            params = (study_id,)
         with self._connect() as conn:
             rows = conn.execute(sql, params).fetchall()
-        return [
+        return tuple(
             Note(
-                id=r["id"],
-                study_id=r["study_id"],
-                kind=r["kind"],
-                text=r["text"],
-                status=r["status"],
-                refs=tuple(json.loads(r["refs_json"] or "[]")),
+                id=str(r["id"]),
+                study_id=str(r["study_id"]),
+                kind=NoteKind(str(r["kind"])),
+                text=str(r["text"]),
+                status=NoteStatus(str(r["status"])),
+                refs=_REFS_ADAPTER.validate_json(str(r["refs_json"] or "[]")),
                 version=int(r["version"]),
                 created_at=float(r["created_at"]),
             )
             for r in rows
-        ]
+        )
 
     # ---- Papers ----
 
@@ -326,7 +357,7 @@ class ResearchStore:
         *,
         abstract: str = "",
         notes: str = "",
-        reading_depth: str = "abstract_only",
+        reading_depth: ReadingDepth = ReadingDepth.ABSTRACT_ONLY,
         content_hash: str = "",
     ) -> Paper:
         now = time.time()
@@ -335,7 +366,7 @@ class ResearchStore:
                 "SELECT id FROM papers WHERE study_id=? AND url=?", (study_id, url)
             ).fetchone()
             if existing:
-                pid = existing["id"]
+                pid = str(existing["id"])
             else:
                 cnt = conn.execute("SELECT COUNT(*) AS c FROM papers WHERE study_id=?", (study_id,)).fetchone()["c"]
                 pid = f"paper-{int(cnt) + 1}"
@@ -356,7 +387,17 @@ class ResearchStore:
                 (id, study_id, title, url, abstract, notes, reading_depth, content_hash, created_at)
                 VALUES (?,?,?,?,?,?,?,?,?)
                 """,
-                (paper.id, paper.study_id, paper.title, paper.url, paper.abstract, paper.notes, paper.reading_depth, paper.content_hash, paper.created_at),
+                (
+                    paper.id,
+                    paper.study_id,
+                    paper.title,
+                    paper.url,
+                    paper.abstract,
+                    paper.notes,
+                    paper.reading_depth.value,
+                    paper.content_hash,
+                    paper.created_at,
+                ),
             )
         return paper
 
@@ -366,51 +407,58 @@ class ResearchStore:
         if row is None:
             raise KeyError(f"Paper not found: {paper_id}")
         return Paper(
-            id=row["id"],
-            study_id=row["study_id"],
-            title=row["title"],
-            url=row["url"],
-            abstract=row["abstract"],
-            notes=row["notes"],
-            reading_depth=row["reading_depth"],
-            content_hash=row["content_hash"],
+            id=str(row["id"]),
+            study_id=str(row["study_id"]),
+            title=str(row["title"]),
+            url=str(row["url"]),
+            abstract=str(row["abstract"]),
+            notes=str(row["notes"]),
+            reading_depth=ReadingDepth(str(row["reading_depth"])),
+            content_hash=str(row["content_hash"]),
             created_at=float(row["created_at"]),
         )
 
-    def list_papers(self, study_id: str) -> list[Paper]:
+    def list_papers(self, study_id: str) -> tuple[Paper, ...]:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM papers WHERE study_id=? ORDER BY created_at ASC", (study_id,)
             ).fetchall()
-        return [
+        return tuple(
             Paper(
-                id=r["id"],
-                study_id=r["study_id"],
-                title=r["title"],
-                url=r["url"],
-                abstract=r["abstract"],
-                notes=r["notes"],
-                reading_depth=r["reading_depth"],
-                content_hash=r["content_hash"],
+                id=str(r["id"]),
+                study_id=str(r["study_id"]),
+                title=str(r["title"]),
+                url=str(r["url"]),
+                abstract=str(r["abstract"]),
+                notes=str(r["notes"]),
+                reading_depth=ReadingDepth(str(r["reading_depth"])),
+                content_hash=str(r["content_hash"]),
                 created_at=float(r["created_at"]),
             )
             for r in rows
-        ]
+        )
 
     # ---- Steering commands & events ----
 
     def add_command(self, study_id: str, kind: SteerKind, text: str = "") -> SteerCommand:
         cid = f"cmd-{uuid4().hex[:8]}"
-        cmd = SteerCommand(id=cid, study_id=study_id, kind=kind, text=text, status="pending", created_at=time.time())
+        cmd = SteerCommand(
+            id=cid,
+            study_id=study_id,
+            kind=kind,
+            text=text,
+            status=CommandStatus.PENDING,
+            created_at=time.time(),
+        )
         with self._lock, self._connect() as conn:
             conn.execute(
                 "INSERT INTO commands(id, study_id, kind, text, status, created_at) VALUES (?,?,?,?,?,?)",
-                (cmd.id, cmd.study_id, cmd.kind, cmd.text, cmd.status, cmd.created_at),
+                (cmd.id, cmd.study_id, cmd.kind.value, cmd.text, cmd.status.value, cmd.created_at),
             )
-        self.append_event(study_id, "command.queued", {"command_id": cid, "kind": kind})
+        self.append_event(study_id, CommandQueuedAudit(command_id=cid, kind=kind))
         return cmd
 
-    def pop_pending_commands(self, study_id: str) -> list[SteerCommand]:
+    def pop_pending_commands(self, study_id: str) -> tuple[SteerCommand, ...]:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM commands WHERE study_id=? AND status='pending' ORDER BY created_at ASC",
@@ -421,23 +469,23 @@ class ResearchStore:
                     "UPDATE commands SET status='applied' WHERE study_id=? AND status='pending'",
                     (study_id,),
                 )
-        return [
+        return tuple(
             SteerCommand(
-                id=r["id"],
-                study_id=r["study_id"],
-                kind=r["kind"],
-                text=r["text"],
-                status="applied",
+                id=str(r["id"]),
+                study_id=str(r["study_id"]),
+                kind=SteerKind(str(r["kind"])),
+                text=str(r["text"]),
+                status=CommandStatus.APPLIED,
                 created_at=float(r["created_at"]),
             )
             for r in rows
-        ]
+        )
 
-    def append_event(self, study_id: str, kind: str, payload: dict[str, Any]) -> int:
+    def append_event(self, study_id: str, event: StudyAuditEvent) -> int:
         with self._lock, self._connect() as conn:
             cur = conn.execute(
                 "INSERT INTO events(study_id, kind, payload_json, created_at) VALUES (?,?,?,?)",
-                (study_id, kind, json.dumps(payload, ensure_ascii=False), time.time()),
+                (study_id, event.event_kind, event.model_dump_json(), time.time()),
             )
             return int(cur.lastrowid or 0)
 
@@ -446,13 +494,14 @@ class ResearchStore:
             row = conn.execute("SELECT MAX(seq) AS m FROM events WHERE study_id=?", (study_id,)).fetchone()
         return int(row["m"] or 0) if row else 0
 
-    def snapshot(self, study_id: str) -> dict[str, Any]:
+    def snapshot(self, study_id: str, *, runtime: RuntimeSummary | None = None) -> StudySnapshot:
         study = self.get_study(study_id)
-        return {
-            "as_of": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "event_cursor": self.event_cursor(study_id),
-            "study": asdict(study),
-            "experiments": [asdict(e) for e in self.list_experiments(study_id)],
-            "notes": [asdict(n) for n in self.list_notes(study_id)],
-            "papers": [asdict(p) for p in self.list_papers(study_id)],
-        }
+        return StudySnapshot(
+            as_of=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            event_cursor=self.event_cursor(study_id),
+            study=study,
+            experiments=self.list_experiments(study_id),
+            notes=self.list_notes(study_id),
+            papers=self.list_papers(study_id),
+            runtime=runtime,
+        )

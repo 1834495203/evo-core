@@ -1,4 +1,4 @@
-"""Strongly-typed application services (zero dynamic RPC or dict-bag indirection)."""
+"""Stateless, constructor-injected application services returning strict domain DTOs (zero dicts)."""
 
 from __future__ import annotations
 
@@ -7,41 +7,97 @@ import json
 from pathlib import Path
 import re
 import shlex
+import subprocess
 import sys
 import time
-from typing import Any
 
+from pydantic import TypeAdapter
+
+from ..config import (
+    ExperimentPolicyConfig,
+    LiteraturePolicyConfig,
+    NotebookPolicyConfig,
+    WorkspacePolicyConfig,
+)
+from ..domain.events import ExperimentFinishedAudit, ExperimentStartedAudit
 from ..domain.models import (
+    ArtifactEntry,
     CheckResult,
+    CheckSuitePayload,
+    DirectoryListing,
     ExecResult,
     ExperimentRun,
     ExperimentSpec,
+    FileSlice,
+    FileWriteReceipt,
     JobLaunchSpec,
+    JobState,
     LogTail,
+    MetricEntry,
     Note,
+    NoteKind,
+    NoteStatus,
     Paper,
+    PaperReadSlice,
+    PaperViewMode,
     SandboxPolicy,
+    TextSearchHit,
+    TextSearchResult,
 )
-from ..domain.ports import ExecutionBackend
-from ..storage.store import ResearchStore
+from ..domain.ports import ExecutionBackend, PaperContentFetcherPort, ResearchRepository
 from .literature_fetch import (
-    _extract_arxiv_id,
-    _select_focused_excerpt_with_spans,
+    extract_arxiv_id,
     extract_section_text,
-    fetch_paper_content,
     format_equations,
     format_outline,
     format_tables,
+    select_focused_excerpt,
 )
+
+_CHECKS_TUPLE_ADAPTER = TypeAdapter(tuple[CheckResult, ...])
+_AUTO_REF_PATTERN = re.compile(r"\b(?:exp_\d+|paper-\d+|note-\d+)\b")
+
+
+def _parse_metrics_entries(raw_json: str) -> tuple[MetricEntry, ...]:
+    """Parse metrics JSON text into immutable MetricEntry records without leaking dicts."""
+    decoder = json.JSONDecoder(object_pairs_hook=list)
+    parsed = decoder.decode(raw_json)
+    if not isinstance(parsed, list):
+        raise ValueError("metrics.json root must be a JSON object")
+    entries: list[MetricEntry] = []
+    for pair in parsed:
+        if not isinstance(pair, tuple) or len(pair) != 2:
+            raise ValueError("metrics.json root must be a JSON object")
+        key, val = pair
+        if isinstance(val, (bool, int, float, str)):
+            entries.append(MetricEntry(name=str(key), value=val))
+        else:
+            entries.append(MetricEntry(name=str(key), value=json.dumps(val, ensure_ascii=False)))
+    return tuple(entries)
+
+
+def _parse_check_results(raw_json: str) -> tuple[CheckResult, ...]:
+    stripped = raw_json.strip()
+    if stripped.startswith("["):
+        return _CHECKS_TUPLE_ADAPTER.validate_json(stripped)
+    suite = CheckSuitePayload.model_validate_json(stripped)
+    return suite.checks
 
 
 class WorkspaceService:
-    """Safe workspace file operations with optional Python AST syntax verification."""
+    """Stateless workspace file service governed by WorkspacePolicyConfig."""
 
-    def __init__(self, workspace: Path, *, check_python_syntax: bool = True) -> None:
+    def __init__(
+        self,
+        workspace: Path,
+        *,
+        policy: WorkspacePolicyConfig,
+        check_python_syntax: bool = True,
+    ) -> None:
         self.workspace = workspace.resolve()
         self.workspace.mkdir(parents=True, exist_ok=True)
-        self.check_python_syntax = check_python_syntax
+        self._policy = policy
+        self._check_python_syntax = check_python_syntax
 
     def _resolve(self, rel_path: str) -> Path:
         p = (self.workspace / rel_path).resolve()
@@ -49,40 +105,44 @@ class WorkspaceService:
             raise ValueError(f"Path escapes workspace: {rel_path}")
         return p
 
-    def ls(self, path: str = ".") -> list[str]:
+    def ls(self, path: str = ".") -> DirectoryListing:
         target = self._resolve(path)
         if not target.is_dir():
             raise NotADirectoryError(f"Not a directory: {path}")
-        return sorted(
-            (item.name + ("/" if item.is_dir() else ""))
-            for item in target.iterdir()
-            if item.name != "__pycache__"
+        entries = tuple(
+            sorted(
+                (item.name + ("/" if item.is_dir() else ""))
+                for item in target.iterdir()
+                if item.name != "__pycache__"
+            )
         )
+        return DirectoryListing(path=path, entries=entries)
 
-    def read_file(self, path: str, *, offset: int = 0, limit: int = 16_000) -> dict[str, Any]:
+    def read_file(self, path: str, *, offset: int = 0, limit: int | None = None) -> FileSlice:
+        eff_limit = self._policy.default_read_limit_chars if limit is None else limit
         target = self._resolve(path)
         text = target.read_text(encoding="utf-8", errors="replace")
         start = max(0, int(offset))
-        end = min(len(text), start + max(1, int(limit)))
-        return {
-            "path": path,
-            "text": text[start:end],
-            "total_chars": len(text),
-            "next_offset": end if end < len(text) else None,
-        }
+        end = min(len(text), start + max(1, int(eff_limit)))
+        return FileSlice(
+            path=path,
+            text=text[start:end],
+            total_chars=len(text),
+            next_offset=end if end < len(text) else None,
+        )
 
     def _validate_syntax(self, target: Path, content: str) -> None:
-        if self.check_python_syntax and target.suffix == ".py":
+        if self._check_python_syntax and target.suffix == ".py":
             ast.parse(content, filename=str(target))
 
-    def write_file(self, path: str, content: str) -> dict[str, Any]:
+    def write_file(self, path: str, content: str) -> FileWriteReceipt:
         target = self._resolve(path)
         self._validate_syntax(target, content)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
-        return {"path": path, "bytes": len(content.encode("utf-8"))}
+        return FileWriteReceipt(path=path, bytes_written=len(content.encode("utf-8")))
 
-    def edit_file(self, path: str, target_text: str, replacement: str) -> dict[str, Any]:
+    def edit_file(self, path: str, target_text: str, replacement: str) -> FileWriteReceipt:
         target = self._resolve(path)
         original = target.read_text(encoding="utf-8")
         if target_text not in original:
@@ -90,12 +150,14 @@ class WorkspaceService:
         updated = original.replace(target_text, replacement, 1)
         self._validate_syntax(target, updated)
         target.write_text(updated, encoding="utf-8")
-        return {"path": path, "bytes": len(updated.encode("utf-8"))}
+        return FileWriteReceipt(path=path, bytes_written=len(updated.encode("utf-8")))
 
-    def search_text(self, query: str, *, path: str = ".", limit: int = 20) -> list[dict[str, Any]]:
+    def search_text(self, query: str, *, path: str = ".", limit: int | None = None) -> TextSearchResult:
+        eff_limit = self._policy.default_search_limit if limit is None else limit
+        preview_cap = self._policy.search_line_preview_chars
         base = self._resolve(path)
         pattern = re.compile(query, re.IGNORECASE)
-        hits: list[dict[str, Any]] = []
+        hits: list[TextSearchHit] = []
         files = [base] if base.is_file() else sorted(p for p in base.rglob("*") if p.is_file())
         for fp in files:
             if "__pycache__" in fp.parts or ".git" in fp.parts:
@@ -106,37 +168,40 @@ class WorkspaceService:
                 continue
             for idx, line in enumerate(lines, start=1):
                 if pattern.search(line):
-                    hits.append({
-                        "path": fp.relative_to(self.workspace).as_posix(),
-                        "line": idx,
-                        "text": line[:200],
-                    })
-                    if len(hits) >= limit:
-                        return hits
-        return hits
+                    hits.append(
+                        TextSearchHit(
+                            path=fp.relative_to(self.workspace).as_posix(),
+                            line=idx,
+                            text=line[:preview_cap],
+                        )
+                    )
+                    if len(hits) >= eff_limit:
+                        return TextSearchResult(query=query, hits=tuple(hits))
+        return TextSearchResult(query=query, hits=tuple(hits))
 
 
 class NotebookService:
-    """Living research working memory backed directly by ResearchStore."""
+    """Stateless research working-memory service backed by ResearchRepository."""
 
-    def __init__(self, store: ResearchStore, study_id: str) -> None:
-        self.store = store
-        self.study_id = study_id
+    def __init__(self, repository: ResearchRepository, *, policy: NotebookPolicyConfig) -> None:
+        self._repository = repository
+        self._policy = policy
 
     def record(
         self,
-        kind: str,
+        study_id: str,
+        kind: NoteKind,
         text: str,
         *,
         note_id: str | None = None,
-        status: str = "active",
+        status: NoteStatus = NoteStatus.ACTIVE,
         refs: tuple[str, ...] = (),
     ) -> Note:
         auto_refs = set(refs)
-        for token in re.findall(r"\b(?:exp_\d+|paper-\d+|note-\d+)\b", text):
+        for token in _AUTO_REF_PATTERN.findall(text):
             auto_refs.add(token)
-        return self.store.save_note(
-            self.study_id,
+        return self._repository.save_note(
+            study_id,
             kind,
             text,
             note_id=note_id,
@@ -144,123 +209,153 @@ class NotebookService:
             refs=tuple(sorted(auto_refs)),
         )
 
-    def list(self, *, kind: str = "") -> list[Note]:
-        return self.store.list_notes(self.study_id, kind=kind)
+    def list_notes(self, study_id: str, *, kind: NoteKind | None = None) -> tuple[Note, ...]:
+        return self._repository.list_notes(study_id, kind=kind)
 
-    def render_markdown(self, *, max_chars: int = 4000) -> str:
-        notes = self.list()
+    def render_markdown(self, study_id: str) -> str:
+        notes = self.list_notes(study_id)
         if not notes:
             return ""
-        lines = [f"- [{n.id} | {n.kind} | {n.status}] {n.text}" for n in notes[-25:]]
-        return "\n".join(lines)[:max_chars]
+        recent = notes[-self._policy.max_pinned_notes :]
+        lines = [f"- [{n.id} | {n.kind.value} | {n.status.value}] {n.text}" for n in recent]
+        return "\n".join(lines)[: self._policy.max_rendered_chars]
 
 
 class LiteratureService:
-    """Paper discovery and full-text reading backed by ResearchStore artifacts."""
-
-    def __init__(self, store: ResearchStore, study_id: str) -> None:
-        self.store = store
-        self.study_id = study_id
-
-    def add(self, title: str, url: str, *, abstract: str = "", notes: str = "") -> Paper:
-        return self.store.save_paper(self.study_id, title, url, abstract=abstract, notes=notes)
-
-    def read(
-        self,
-        reference: str,
-        *,
-        offset: int = 0,
-        limit: int = 12_000,
-        focus_query: str = "",
-        section: str = "",
-        view: str = "content",
-    ) -> dict[str, Any]:
-        # Resolve paper-* ID or bare arXiv ID / URL
-        paper: Paper | None = None
-        if reference.startswith("paper-"):
-            paper = self.store.get_paper(self.study_id, reference)
-            url = paper.url
-        else:
-            aid = _extract_arxiv_id(reference)
-            url = f"https://arxiv.org/abs/{aid}" if aid else reference
-
-        if paper and paper.content_hash:
-            text = self.store.get_artifact(paper.content_hash).decode("utf-8", errors="replace")
-            title = paper.title
-            depth = paper.reading_depth
-        else:
-            fetched = fetch_paper_content(url)
-            text = fetched["text"]
-            title = fetched.get("title") or (paper.title if paper else url)
-            depth = fetched.get("reading_depth", "fulltext_read")
-            sha = self.store.put_artifact(text)
-            paper = self.store.save_paper(
-                self.study_id, title, url, reading_depth=depth, content_hash=sha
-            )
-
-        if view == "outline":
-            out_txt, next_off = format_outline(text, max_chars=limit), None
-        elif view == "tables":
-            out_txt, next_off = format_tables(text, offset=offset, cap=limit)
-        elif view == "equations":
-            out_txt, next_off = format_equations(text, offset=offset, cap=limit)
-        elif section.strip():
-            out_txt, _, next_off, _ = extract_section_text(text, section, offset=offset, cap=limit)
-        elif focus_query.strip():
-            out_txt, _, next_off, _ = _select_focused_excerpt_with_spans(text, focus_query, limit, offset=offset)
-        else:
-            start = max(0, int(offset))
-            out_txt = text[start : start + limit]
-            next_off = start + limit if start + limit < len(text) else None
-
-        return {
-            "paper_id": paper.id,
-            "title": title,
-            "url": url,
-            "reading_depth": depth,
-            "text": out_txt,
-            "total_chars": len(text),
-            "next_offset": next_off,
-        }
-
-    def list(self) -> list[Paper]:
-        return self.store.list_papers(self.study_id)
-
-
-class ExperimentService:
-    """Submits, tracks, tails, and verifies formal experiments via the unified ExecutionBackend."""
+    """Stateless paper discovery and reading service backed by ResearchRepository & PaperContentFetcherPort."""
 
     def __init__(
         self,
-        store: ResearchStore,
-        backend: ExecutionBackend,
-        policy: SandboxPolicy,
-        workspace: Path,
-        study_id: str,
+        repository: ResearchRepository,
+        fetcher: PaperContentFetcherPort,
         *,
+        policy: LiteraturePolicyConfig,
+        workspace: Path | None = None,
+    ) -> None:
+        self._repository = repository
+        self._fetcher = fetcher
+        self._policy = policy
+        self._workspace = workspace.resolve() if workspace else None
+
+    def add(self, study_id: str, title: str, url: str, *, abstract: str = "", notes: str = "") -> Paper:
+        return self._repository.save_paper(study_id, title, url, abstract=abstract, notes=notes)
+
+    def read(
+        self,
+        study_id: str,
+        reference: str,
+        *,
+        offset: int = 0,
+        limit: int | None = None,
+        focus_query: str = "",
+        section: str = "",
+        view: PaperViewMode = PaperViewMode.CONTENT,
+    ) -> PaperReadSlice:
+        eff_limit = self._policy.default_read_limit_chars if limit is None else limit
+        paper: Paper | None = None
+        if reference.startswith("paper-"):
+            paper = self._repository.get_paper(study_id, reference)
+            url = paper.url
+        else:
+            aid = extract_arxiv_id(reference)
+            url = f"https://arxiv.org/abs/{aid}" if aid else reference
+
+        if paper is not None and paper.content_hash:
+            text = self._repository.get_artifact(paper.content_hash).decode("utf-8", errors="replace")
+            title = paper.title
+            depth = paper.reading_depth
+        else:
+            fetched = self._fetcher.fetch(url, workspace=self._workspace)
+            text = fetched.text
+            title = fetched.title or (paper.title if paper else url)
+            depth = fetched.reading_depth
+            sha = self._repository.put_artifact(text)
+            paper = self._repository.save_paper(
+                study_id,
+                title,
+                fetched.url,
+                reading_depth=depth,
+                content_hash=sha,
+            )
+            url = fetched.url
+
+        if view == PaperViewMode.OUTLINE:
+            out_txt = format_outline(text, max_chars=min(eff_limit, self._policy.outline_max_chars))
+            next_off: int | None = None
+        elif view == PaperViewMode.TABLES:
+            out_txt, next_off = format_tables(text, offset=offset, cap=eff_limit)
+        elif view == PaperViewMode.EQUATIONS:
+            out_txt, next_off = format_equations(text, offset=offset, cap=eff_limit)
+        elif section.strip():
+            sec_slice = extract_section_text(text, section, offset=offset, cap=eff_limit)
+            out_txt, next_off = sec_slice.text, sec_slice.next_offset
+        elif focus_query.strip():
+            exc_slice = select_focused_excerpt(
+                text,
+                focus_query,
+                eff_limit,
+                offset=offset,
+                policy=self._policy,
+            )
+            out_txt, next_off = exc_slice.text, exc_slice.next_offset
+        else:
+            start = max(0, int(offset))
+            out_txt = text[start : start + eff_limit]
+            next_off = start + eff_limit if start + eff_limit < len(text) else None
+
+        return PaperReadSlice(
+            paper_id=paper.id,
+            title=title,
+            url=url,
+            reading_depth=depth,
+            text=out_txt,
+            total_chars=len(text),
+            next_offset=next_off,
+        )
+
+    def list_papers(self, study_id: str) -> tuple[Paper, ...]:
+        return self._repository.list_papers(study_id)
+
+
+class ExperimentService:
+    """Stateless formal experiment lifecycle service governed by ExperimentPolicyConfig."""
+
+    def __init__(
+        self,
+        repository: ResearchRepository,
+        backend: ExecutionBackend,
+        sandbox_policy: SandboxPolicy,
+        workspace: Path,
+        *,
+        policy: ExperimentPolicyConfig,
         max_experiments: int | None = None,
     ) -> None:
-        self.store = store
-        self.backend = backend
-        self.policy = policy
-        self.workspace = workspace.resolve()
-        self.study_id = study_id
-        self.max_experiments = max_experiments
+        self._repository = repository
+        self._backend = backend
+        self._sandbox_policy = sandbox_policy
+        self._workspace = workspace.resolve()
+        self._policy = policy
+        self._max_experiments = max_experiments
 
-    def exec_shell(self, cmd: str, *, timeout: float = 120.0) -> ExecResult:
-        return self.backend.exec(cmd, policy=self.policy, timeout=timeout)
+    @property
+    def backend_name(self) -> str:
+        return self._backend.name
 
-    def submit(self, spec: ExperimentSpec, *, wait: bool = True, poll_interval: float = 0.5) -> ExperimentRun:
-        if self.max_experiments is not None:
-            used = sum(1 for e in self.store.list_experiments(self.study_id) if e.status != "failed")
-            if used >= self.max_experiments:
-                raise RuntimeError(f"Experiment budget reached ({self.max_experiments}).")
+    def exec_shell(self, cmd: str, *, timeout: float | None = None) -> ExecResult:
+        eff_timeout = self._policy.default_exec_timeout_seconds if timeout is None else timeout
+        return self._backend.exec(cmd, policy=self._sandbox_policy, timeout=eff_timeout)
 
-        job_id = self.store.next_experiment_id(self.study_id)
+    def submit(self, study_id: str, spec: ExperimentSpec, *, wait: bool = True) -> ExperimentRun:
+        if self._max_experiments is not None:
+            used = sum(1 for e in self._repository.list_experiments(study_id) if e.status != JobState.FAILED)
+            if used >= self._max_experiments:
+                raise RuntimeError(f"Experiment budget reached ({self._max_experiments}).")
+
+        job_id = self._repository.next_experiment_id(study_id)
         if spec.command:
-            argv = shlex.split(spec.command)
+            argv = tuple(shlex.split(spec.command))
         elif spec.entrypoint:
-            argv = [self.policy.python_executable or sys.executable, spec.entrypoint]
+            argv = (self._sandbox_policy.python_executable or sys.executable, spec.entrypoint)
         else:
             raise ValueError("ExperimentSpec requires either 'entrypoint' or 'command'.")
 
@@ -269,113 +364,136 @@ class ExperimentService:
             name=spec.name,
             command=argv,
             workspace_files=spec.files,
-            policy=self.policy,
+            policy=self._sandbox_policy,
             metrics_path=spec.metrics_path,
         )
-        run = ExperimentRun(id=job_id, study_id=self.study_id, spec=spec, status="running", created_at=time.time())
-        self.store.save_experiment(run)
-        self.backend.start_job(job_id, launch)
-        self.store.append_event(self.study_id, "experiment.started", {"job_id": job_id, "name": spec.name})
+        run = ExperimentRun(
+            id=job_id,
+            study_id=study_id,
+            spec=spec,
+            status=JobState.RUNNING,
+            created_at=time.time(),
+        )
+        self._repository.save_experiment(run)
+        self._backend.start_job(job_id, launch)
+        self._repository.append_event(study_id, ExperimentStartedAudit(job_id=job_id, name=spec.name))
 
         if wait:
-            return self.wait(job_id, poll_interval=poll_interval)
+            return self.wait(study_id, job_id)
         return run
 
-    def refresh(self, job_id: str) -> ExperimentRun:
-        run = self.store.get_experiment(job_id)
-        if run.status in {"succeeded", "failed", "cancelled"}:
+    def refresh(self, study_id: str, job_id: str) -> ExperimentRun:
+        run = self._repository.get_experiment(job_id)
+        if run.status.is_terminal():
             return run
-        st = self.backend.job_status(job_id)
-        if st.state == "running":
+        st = self._backend.job_status(job_id)
+        if st.state == JobState.RUNNING:
             return run
 
-        run.status = st.state
-        run.exit_code = st.exit_code
-        run.error = st.error
-        run.finished_at = time.time()
-
-        results_dir = self.workspace / "results" / job_id
-        pulled = self.backend.pull_outputs(job_id, results_dir)
+        results_dir = self._workspace / "results" / job_id
+        pulled = self._backend.pull_outputs(job_id, results_dir)
+        artifact_entries: list[ArtifactEntry] = list(run.artifacts)
+        existing_paths = {item.relative_path for item in artifact_entries}
         for rel in pulled:
             fp = results_dir / rel
-            if fp.is_file():
-                run.artifacts[rel] = self.store.put_artifact(fp.read_bytes())
+            if fp.is_file() and rel not in existing_paths:
+                artifact_entries.append(ArtifactEntry(relative_path=rel, sha256=self._repository.put_artifact(fp.read_bytes())))
+
+        final_status = st.state
+        final_error = st.error
+        parsed_metrics: tuple[MetricEntry, ...] = ()
 
         metrics_rel = run.spec.metrics_path.removeprefix("outputs/")
         metrics_file = results_dir / metrics_rel
         if metrics_file.is_file():
             try:
-                run.metrics = json.loads(metrics_file.read_text(encoding="utf-8"))
+                parsed_metrics = _parse_metrics_entries(metrics_file.read_text(encoding="utf-8"))
             except Exception as exc:
-                run.status = "failed"
-                run.error = f"Invalid metrics JSON: {exc}"
-        elif run.status == "succeeded":
-            run.status = "failed"
-            run.error = f"Missing metrics file: {run.spec.metrics_path}"
+                final_status = JobState.FAILED
+                final_error = f"Invalid metrics JSON: {exc}"
+        elif final_status == JobState.SUCCEEDED:
+            final_status = JobState.FAILED
+            final_error = f"Missing metrics file: {run.spec.metrics_path}"
 
-        self.store.save_experiment(run)
-        if run.status == "succeeded" and run.spec.check_entrypoint:
-            run = self.verify(job_id, run.spec.check_entrypoint)
-        self.store.append_event(
-            self.study_id,
-            "experiment.finished",
-            {"job_id": job_id, "status": run.status, "checks_passed": run.checks_passed},
+        updated = run.model_copy(
+            update={
+                "status": final_status,
+                "exit_code": st.exit_code,
+                "error": final_error,
+                "finished_at": time.time(),
+                "artifacts": tuple(artifact_entries),
+                "metrics": parsed_metrics,
+            }
         )
-        return run
+        self._repository.save_experiment(updated)
+        if updated.status == JobState.SUCCEEDED and updated.spec.check_entrypoint:
+            updated = self.verify(study_id, job_id, updated.spec.check_entrypoint)
+        self._repository.append_event(
+            study_id,
+            ExperimentFinishedAudit(
+                job_id=job_id,
+                status=updated.status,
+                checks_passed=updated.checks_passed,
+            ),
+        )
+        return updated
 
-    def wait(self, job_id: str, *, timeout: float | None = None, poll_interval: float = 0.5) -> ExperimentRun:
+    def wait(self, study_id: str, job_id: str, *, timeout: float | None = None) -> ExperimentRun:
         t0 = time.monotonic()
         while True:
-            run = self.refresh(job_id)
-            if run.status in {"succeeded", "failed", "cancelled"}:
+            run = self.refresh(study_id, job_id)
+            if run.status.is_terminal():
                 return run
             if timeout is not None and (time.monotonic() - t0) >= timeout:
                 return run
-            time.sleep(poll_interval)
+            time.sleep(self._policy.poll_interval_seconds)
 
-    def tail(self, job_id: str, *, max_bytes: int = 4000) -> LogTail:
-        return self.backend.tail_job(job_id, max_bytes=max_bytes)
+    def tail(self, job_id: str, *, max_bytes: int | None = None) -> LogTail:
+        eff_bytes = self._policy.default_tail_max_bytes if max_bytes is None else max_bytes
+        return self._backend.tail_job(job_id, max_bytes=eff_bytes)
 
-    def verify(self, job_id: str, check_entrypoint: str) -> ExperimentRun:
-        import subprocess as _sp
-
-        run = self.store.get_experiment(job_id)
-        results_dir = self.workspace / "results" / job_id
-        check_path = (self.workspace / check_entrypoint).resolve()
+    def verify(self, study_id: str, job_id: str, check_entrypoint: str) -> ExperimentRun:
+        run = self._repository.get_experiment(job_id)
+        results_dir = self._workspace / "results" / job_id
+        check_path = (self._workspace / check_entrypoint).resolve()
         if not check_path.is_file():
             raise FileNotFoundError(f"Check script not found: {check_entrypoint}")
 
-        if self.backend.name == "remote":
-            proc = _sp.run(
+        verify_timeout = self._policy.verify_timeout_seconds
+        if self._backend.name == "remote":
+            proc = subprocess.run(
                 [sys.executable, str(check_path), str(results_dir)],
-                cwd=str(self.workspace),
+                cwd=str(self._workspace),
                 capture_output=True,
                 text=True,
-                timeout=120,
+                timeout=verify_timeout,
             )
             rc, stderr = proc.returncode, proc.stderr or ""
         else:
-            py = self.policy.python_executable or sys.executable
-            res = self.backend.exec(
+            py = self._sandbox_policy.python_executable or sys.executable
+            res = self._backend.exec(
                 f'"{py}" "{check_path}" "{results_dir}"',
-                policy=self.policy,
-                timeout=120.0,
+                policy=self._sandbox_policy,
+                timeout=verify_timeout,
             )
             rc, stderr = res.exit_code, res.stderr
 
         checks_file = results_dir / "checks.json"
         if checks_file.is_file():
-            raw = json.loads(checks_file.read_text(encoding="utf-8"))
-            items = raw.get("checks") if isinstance(raw, dict) else raw
-            run.checks = [
-                CheckResult(name=str(c["name"]), passed=bool(c["passed"]), detail=str(c.get("detail", "")))
-                for c in (items or [])
-            ]
-            run.checks_passed = bool(run.checks) and all(c.passed for c in run.checks)
+            checks = _parse_check_results(checks_file.read_text(encoding="utf-8"))
+            checks_passed = bool(checks) and all(c.passed for c in checks)
         else:
-            run.checks = [CheckResult(name="exit_code", passed=(rc == 0), detail=stderr[:300])]
-            run.checks_passed = rc == 0
-        return self.store.save_experiment(run)
+            checks = (
+                CheckResult(
+                    name="exit_code",
+                    passed=(rc == 0),
+                    detail=stderr[: self._policy.verify_stderr_preview_chars],
+                ),
+            )
+            checks_passed = rc == 0
 
-    def list(self) -> list[ExperimentRun]:
-        return [self.refresh(e.id) for e in self.store.list_experiments(self.study_id)]
+        updated = run.model_copy(update={"checks": checks, "checks_passed": checks_passed})
+        return self._repository.save_experiment(updated)
+
+    def list_experiments(self, study_id: str) -> tuple[ExperimentRun, ...]:
+        return tuple(self.refresh(study_id, e.id) for e in self._repository.list_experiments(study_id))

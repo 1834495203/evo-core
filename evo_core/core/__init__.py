@@ -1,16 +1,16 @@
-"""Core kernel, LLM client, compactor, and strongly-typed services."""
+"""Core kernel, LLM gateway, compactor, and stateless domain services."""
 
 from .compactor import ContextCompactor
-from .llm import ChatClient, LLMResponse, ToolCallRequest
+from .kernel import ResearchKernel
+from .llm import ChatClient
 from .services import ExperimentService, LiteratureService, NotebookService, WorkspaceService
 
 __all__ = [
     "ChatClient",
     "ContextCompactor",
     "ExperimentService",
-    "LLMResponse",
     "LiteratureService",
     "NotebookService",
-    "ToolCallRequest",
+    "ResearchKernel",
     "WorkspaceService",
 ]
